@@ -6010,9 +6010,7 @@ impl AnyConnection {
     /// reset from draft-17.
     ///
     /// `stream_count` is the number of data streams the publication opened,
-    /// which is `0` for an offer that sent no objects. **Draft-14 ignores it**:
-    /// that draft's endpoint writes 0 itself, which is right for a publication
-    /// that opened no streams and wrong for one that did.
+    /// which is `0` for an offer that sent no objects.
     ///
     /// # The FIN after it
     ///
@@ -6047,7 +6045,7 @@ impl AnyConnection {
                 .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft14")]
             (Self::Draft14(c), AnyRequest::ControlPlane { request_id, .. }) => c
-                .publish_done(*request_id, status_code, reason)
+                .publish_done(*request_id, status_code, stream_count, reason)
                 .await
                 .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft15")]

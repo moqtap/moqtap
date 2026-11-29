@@ -1559,6 +1559,12 @@ impl Endpoint {
 
     /// Build the SUBSCRIBE_DONE ending a subscription this endpoint accepted.
     ///
+    /// `final_location` is the Final Group and Final Object, and `None` when no
+    /// object was published. draft-07 Section 6.19: "ContentExists: 1 if an
+    /// object has been published for this subscription, 0 if not", and "Final
+    /// Group: The largest Group ID sent by the publisher in an OBJECT message in
+    /// this track."
+    ///
     /// # Errors
     ///
     /// [`EndpointError::UnknownSubscribe`] if the peer opened no subscription
@@ -1568,6 +1574,7 @@ impl Endpoint {
         &mut self,
         subscribe_id: VarInt,
         status_code: VarInt,
+        final_location: Option<Location>,
         reason_phrase: Vec<u8>,
     ) -> Result<ControlMessage, EndpointError> {
         let id = subscribe_id.into_inner();
@@ -1577,9 +1584,13 @@ impl Endpoint {
         Ok(ControlMessage::SubscribeDone(SubscribeDone {
             subscribe_id,
             status_code,
-            content_exists: ContentExists::NoLargestLocation,
-            final_group: None,
-            final_object: None,
+            content_exists: if final_location.is_some() {
+                ContentExists::HasLargestLocation
+            } else {
+                ContentExists::NoLargestLocation
+            },
+            final_group: final_location.map(|l| l.group),
+            final_object: final_location.map(|l| l.object),
             reason_phrase,
         }))
     }

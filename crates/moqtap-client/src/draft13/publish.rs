@@ -33,6 +33,23 @@ pub enum PublishError {
     },
 }
 
+/// The peer's message that may still arrive after this endpoint ended the
+/// subscription, because the peer wrote it before it read this endpoint's.
+///
+/// draft-13 Section 8.12: "After sending SUBSCRIBE_DONE, the sender can
+/// immediately destroy subscription state". Nothing tells the subscriber the
+/// publisher has done so, and a subscriber that sent UNSUBSCRIBE can still be
+/// sent the publisher's SUBSCRIBE_DONE: either end's last message can cross the
+/// other's. One crossing message is taken; a second is refused like any other
+/// message for an ended subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Late {
+    /// The subscribing peer's UNSUBSCRIBE, after this endpoint's SUBSCRIBE_DONE.
+    Unsubscribe,
+    /// The publishing peer's SUBSCRIBE_DONE, after this endpoint's UNSUBSCRIBE.
+    Done,
+}
+
 /// Pure state machine for a subscription a PUBLISH opened.
 /// Transitions: Idle -> Publishing -> Active -> Done.
 ///
@@ -45,6 +62,7 @@ pub enum PublishError {
 /// each direction of the flow names its own half of it.
 pub struct PublishStateMachine {
     state: PublishState,
+    late: Option<Late>,
 }
 
 impl Default for PublishStateMachine {
@@ -56,7 +74,7 @@ impl Default for PublishStateMachine {
 impl PublishStateMachine {
     /// Creates a new state machine in the [`PublishState::Idle`] state.
     pub fn new() -> Self {
-        Self { state: PublishState::Idle }
+        Self { state: PublishState::Idle, late: None }
     }
 
     /// Returns the current state of the subscription.
@@ -99,11 +117,18 @@ impl PublishStateMachine {
     /// subscription that is established, and a PUBLISH it has not answered yet
     /// is refused with PUBLISH_ERROR instead.
     pub fn on_unsubscribe_sent(&mut self) -> Result<(), PublishError> {
-        self.step(PublishState::Active, PublishState::Done, "on_unsubscribe_sent")
+        self.step(PublishState::Active, PublishState::Done, "on_unsubscribe_sent")?;
+        self.late = Some(Late::Done);
+        Ok(())
     }
 
-    /// Active -> Done (the publishing peer sent SUBSCRIBE_DONE).
+    /// Active -> Done (the publishing peer sent SUBSCRIBE_DONE), and `Done`
+    /// unchanged for the one that may cross this endpoint's UNSUBSCRIBE.
     pub fn on_subscribe_done_received(&mut self) -> Result<(), PublishError> {
+        if self.late == Some(Late::Done) {
+            self.late = None;
+            return Ok(());
+        }
         self.step(PublishState::Active, PublishState::Done, "on_subscribe_done_received")
     }
 
@@ -132,16 +157,23 @@ impl PublishStateMachine {
 
     /// Active -> Done (this endpoint, as the publisher, sent SUBSCRIBE_DONE).
     pub fn on_subscribe_done_sent(&mut self) -> Result<(), PublishError> {
-        self.step(PublishState::Active, PublishState::Done, "on_subscribe_done_sent")
+        self.step(PublishState::Active, PublishState::Done, "on_subscribe_done_sent")?;
+        self.late = Some(Late::Unsubscribe);
+        Ok(())
     }
 
-    /// Active -> Done (the subscribing peer sent UNSUBSCRIBE).
+    /// Active -> Done (the subscribing peer sent UNSUBSCRIBE), and `Done`
+    /// unchanged for the one that may cross this endpoint's SUBSCRIBE_DONE.
     ///
     /// The mirror of [`Self::on_unsubscribe_sent`] and the same step, on a
     /// subscription this endpoint opened rather than one it took. Section 8.11
     /// gives the message to the subscriber alone, so which end sends it
     /// follows from which end made the offer.
     pub fn on_unsubscribe_received(&mut self) -> Result<(), PublishError> {
+        if self.late == Some(Late::Unsubscribe) {
+            self.late = None;
+            return Ok(());
+        }
         self.step(PublishState::Active, PublishState::Done, "on_unsubscribe_received")
     }
 }

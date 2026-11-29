@@ -1602,7 +1602,12 @@ fn endpoint_send_publish_done_for_publish() {
     ep.receive_publish_ok(&ok).unwrap();
 
     let msg = ep
-        .send_publish_done(req_id, VarInt::from_u64(0).unwrap(), b"done".to_vec())
+        .send_publish_done(
+            req_id,
+            VarInt::from_u64(0).unwrap(),
+            VarInt::from_u64(0).unwrap(),
+            b"done".to_vec(),
+        )
         .expect("should generate publish done");
     match msg {
         ControlMessage::PublishDone(pd) => {

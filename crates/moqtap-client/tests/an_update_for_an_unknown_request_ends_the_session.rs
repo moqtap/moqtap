@@ -380,9 +380,6 @@ macro_rules! we_finish {
         $ep.send_subscribe_done($crate::v($id), $crate::v(0), $crate::v(0), Vec::new())
     };
     (publish_done, $ep:expr, $id:expr) => {
-        $ep.send_publish_done($crate::v($id), $crate::v(0), Vec::new())
-    };
-    (publish_done_count, $ep:expr, $id:expr) => {
         $ep.send_publish_done($crate::v($id), $crate::v(0), $crate::v(0), Vec::new())
     };
 }
@@ -546,8 +543,8 @@ macro_rules! update_gates {
                 still_running(&ep);
             }
 
-            /// An update naming a subscription that has **ended** is refused
-            /// by the flow, and the session survives.
+            /// An update naming a subscription the peer has **ended** is
+            /// refused by the flow, and the session survives.
             ///
             /// An ended subscription existed, so this is not the case the
             /// draft ends the session over. The record outlives the
@@ -555,7 +552,8 @@ macro_rules! update_gates {
             #[test]
             fn an_update_for_an_ended_subscription_is_refused_by_the_flow() {
                 let mut ep = publishing();
-                crate::we_finish!($finish, ep, PEERS_FIRST).expect("end the subscription");
+                ep.receive_unsubscribe(&Unsubscribe { request_id: $crate::v(PEERS_FIRST) })
+                    .expect("the peer ends the subscription");
 
                 let err = crate::receive_update!($updmsg, ep, PEERS_UPDATE, PEERS_FIRST)
                     .expect_err("an ended subscription was updated");
@@ -615,12 +613,42 @@ macro_rules! update_gates {
                 still_running(&ep);
             }
 
+            /// An update that crossed this endpoint's SUBSCRIBE_DONE or
+            /// PUBLISH_DONE is taken, until the peer's UNSUBSCRIBE says nothing
+            /// more is on its way.
+            ///
+            /// The subscriber cannot know the subscription has ended until the
+            /// SUBSCRIBE_DONE or PUBLISH_DONE arrives, so an update it sent
+            /// before then is ordinary traffic.
+            #[test]
+            fn an_update_that_crossed_the_publishers_done_is_taken() {
+                let mut ep = publishing();
+                crate::we_finish!($finish, ep, PEERS_FIRST).expect("end the subscription");
+
+                ep.receive_message(crate::peers_update_message!(
+                    $updmsg,
+                    PEERS_UPDATE,
+                    PEERS_FIRST
+                ))
+                .expect("an update that crossed the SUBSCRIBE_DONE or PUBLISH_DONE");
+                ep.receive_unsubscribe(&Unsubscribe { request_id: $crate::v(PEERS_FIRST) })
+                    .expect("an UNSUBSCRIBE that crossed it too");
+                let err = crate::receive_update!($updmsg, ep, PEERS_UPDATE + 2, PEERS_FIRST)
+                    .expect_err("an update after the peer's own UNSUBSCRIBE was taken");
+                assert!(
+                    matches!(err, EndpointError::Subscription(_)),
+                    "the refusal should come from the subscription's flow, and was {err:?}"
+                );
+                still_running(&ep);
+            }
+
             /// An update arriving the way the control stream delivers one
             /// reaches the peer's record.
             #[test]
             fn an_update_off_the_control_stream_reaches_the_peers_record() {
                 let mut ep = publishing();
-                crate::we_finish!($finish, ep, PEERS_FIRST).expect("end the subscription");
+                ep.receive_unsubscribe(&Unsubscribe { request_id: $crate::v(PEERS_FIRST) })
+                    .expect("the peer ends the subscription");
 
                 ep.receive_message(crate::peers_update_message!(
                     $updmsg,
@@ -694,5 +722,5 @@ update_gates!(
     publish_done,
     "9.10"
 );
-update_gates!(draft15, "draft15", 0, alpn, bare, params, params, publish_done_count, "9.11");
-update_gates!(draft16, "draft16", 0, alpn, bare, renamed, ext, publish_done_count, "9.11");
+update_gates!(draft15, "draft15", 0, alpn, bare, params, params, publish_done, "9.11");
+update_gates!(draft16, "draft16", 0, alpn, bare, renamed, ext, publish_done, "9.11");

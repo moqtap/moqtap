@@ -24,10 +24,33 @@ pub enum SubscriptionError {
     },
 }
 
+/// What the subscribing peer may still send after this endpoint ended a
+/// subscription it publishes: messages written before the peer read the one
+/// that ended it.
+///
+/// draft-16 Section 9.15: "After sending PUBLISH_DONE, the sender can
+/// immediately destroy subscription state". Nothing tells the subscriber the
+/// publisher has done so, so an UNSUBSCRIBE or REQUEST_UPDATE already on its
+/// way is ordinary traffic.
+///
+/// One UNSUBSCRIBE closes the window, because the subscriber sends nothing
+/// after it. After REQUEST_ERROR only an update can be in flight: an update is
+/// taken before the answer, and an UNSUBSCRIBE only from Active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Late {
+    /// Nothing: the subscription is live, has not started, or the peer ended it.
+    Nothing,
+    /// An update, after this endpoint answered with REQUEST_ERROR.
+    Update,
+    /// An update or one UNSUBSCRIBE, after this endpoint's PUBLISH_DONE.
+    UpdateOrUnsubscribe,
+}
+
 /// Pure state machine for a MoQT subscription.
 /// Transitions: Idle -> Subscribing -> Active -> Done.
 pub struct SubscriptionStateMachine {
     state: SubscriptionState,
+    late: Late,
 }
 
 impl Default for SubscriptionStateMachine {
@@ -39,7 +62,7 @@ impl Default for SubscriptionStateMachine {
 impl SubscriptionStateMachine {
     /// Creates a new state machine in the [`SubscriptionState::Idle`] state.
     pub fn new() -> Self {
-        Self { state: SubscriptionState::Idle }
+        Self { state: SubscriptionState::Idle, late: Late::Nothing }
     }
 
     /// Returns the current state of the subscription.
@@ -184,11 +207,19 @@ impl SubscriptionStateMachine {
         self.on_subscribe_error().map_err(|_| SubscriptionError::InvalidTransition {
             from: self.state(),
             event: "on_request_error_sent".to_string(),
-        })
+        })?;
+        self.late = Late::Update;
+        Ok(())
     }
 
-    /// Active -> Done (UNSUBSCRIBE received from the subscribing peer).
+    /// Active -> Done (UNSUBSCRIBE received from the subscribing peer), and
+    /// `Done` unchanged for the one UNSUBSCRIBE that may cross this endpoint's
+    /// PUBLISH_DONE. See `Late`.
     pub fn on_unsubscribe_received(&mut self) -> Result<(), SubscriptionError> {
+        if self.state == SubscriptionState::Done && self.late == Late::UpdateOrUnsubscribe {
+            self.late = Late::Nothing;
+            return Ok(());
+        }
         self.on_unsubscribe().map_err(|_| SubscriptionError::InvalidTransition {
             from: self.state(),
             event: "on_unsubscribe_received".to_string(),
@@ -200,14 +231,24 @@ impl SubscriptionStateMachine {
     /// message, and the withdrawal it answers has already recorded the end.
     /// See [`SubscriptionStateMachine::on_publish_done`], whose tolerance this inherits.
     pub fn on_publish_done_sent(&mut self) -> Result<(), SubscriptionError> {
+        let ended_here = self.state == SubscriptionState::Active;
         self.on_publish_done().map_err(|_| SubscriptionError::InvalidTransition {
             from: self.state(),
             event: "on_publish_done_sent".to_string(),
-        })
+        })?;
+        if ended_here {
+            self.late = Late::UpdateOrUnsubscribe;
+        }
+        Ok(())
     }
 
-    /// Subscribing or Active, unchanged (REQUEST_UPDATE received from the subscribing peer).
+    /// Subscribing or Active, unchanged (REQUEST_UPDATE received from the subscribing
+    /// peer), and `Done` unchanged while an update may still cross the message
+    /// this endpoint ended the subscription with. See `Late`.
     pub fn on_request_update_received(&mut self) -> Result<(), SubscriptionError> {
+        if self.state == SubscriptionState::Done && self.late != Late::Nothing {
+            return Ok(());
+        }
         self.on_subscribe_update().map_err(|_| SubscriptionError::InvalidTransition {
             from: self.state(),
             event: "on_request_update_received".to_string(),

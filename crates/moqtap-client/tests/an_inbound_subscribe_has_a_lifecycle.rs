@@ -119,6 +119,45 @@ macro_rules! unsubscribe_of {
     };
 }
 
+/// What SUBSCRIBE_DONE carries besides its code and reason: a final location
+/// on draft-07, none here because nothing was published, and a stream count
+/// from draft-08.
+#[macro_export]
+macro_rules! done_detail {
+    (draft07) => {
+        None
+    };
+    ($draft:ident) => {
+        $crate::v(0)
+    };
+}
+
+/// SUBSCRIBE_DONE carries what the caller passed: a final location on draft-07
+/// and a stream count from draft-08.
+#[macro_export]
+macro_rules! done_carries_the_callers_detail {
+    (draft07, $ep:expr, $id:expr) => {{
+        let at = Location { group: $crate::v(4), object: $crate::v(9) };
+        let msg = $ep
+            .send_subscribe_done($id, $crate::v(0), Some(at), Vec::new())
+            .expect("end the subscription");
+        let ControlMessage::SubscribeDone(done) = msg else {
+            panic!("not a SUBSCRIBE_DONE: {msg:?}");
+        };
+        assert_eq!(done.content_exists, ContentExists::HasLargestLocation);
+        assert_eq!((done.final_group, done.final_object), (Some(at.group), Some(at.object)));
+    }};
+    ($draft:ident, $ep:expr, $id:expr) => {{
+        let msg = $ep
+            .send_subscribe_done($id, $crate::v(0), $crate::v(5), Vec::new())
+            .expect("end the subscription");
+        let ControlMessage::SubscribeDone(done) = msg else {
+            panic!("not a SUBSCRIBE_DONE: {msg:?}");
+        };
+        assert_eq!(done.stream_count, $crate::v(5));
+    }};
+}
+
 /// The setup parameters each draft requires. Draft-07 requires a ROLE of both
 /// endpoints and is the only one of the five that does.
 #[macro_export]
@@ -296,7 +335,12 @@ macro_rules! inbound_subscribe_gates {
             fn an_unanswered_subscribe_cannot_be_ended() {
                 let mut ep = subscribed();
                 let err = ep
-                    .send_subscribe_done(peer_id(), $crate::v(0), Vec::new())
+                    .send_subscribe_done(
+                        peer_id(),
+                        $crate::v(0),
+                        crate::done_detail!($draft),
+                        Vec::new(),
+                    )
                     .expect_err("a subscription this endpoint had not accepted was ended");
                 assert!(
                     matches!(err, EndpointError::Subscription(_)),
@@ -326,20 +370,40 @@ macro_rules! inbound_subscribe_gates {
                 still_running(&ep);
             }
 
-            /// The publisher ends an accepted subscription, and nothing
-            /// follows it.
+            /// The publisher ends an accepted subscription, and the one
+            /// UNSUBSCRIBE that crossed its SUBSCRIBE_DONE is taken.
             ///
-            /// The other end of the same subscription, and the message that
-            /// carries it is one this endpoint sends rather than receives -
-            /// which is a different route into the same record.
+            /// The subscriber cannot know the subscription has ended until the
+            /// SUBSCRIBE_DONE arrives, so an UNSUBSCRIBE it sent before then is
+            /// ordinary traffic. Nothing follows that one, so a second is
+            /// refused.
             #[test]
             fn an_accepted_subscribe_is_ended_by_the_publisher() {
                 let mut ep = accepted();
-                ep.send_subscribe_done(peer_id(), $crate::v(0), Vec::new())
-                    .expect("the publisher could not end the subscription it accepted");
+                ep.send_subscribe_done(
+                    peer_id(),
+                    $crate::v(0),
+                    crate::done_detail!($draft),
+                    Vec::new(),
+                )
+                .expect("the publisher could not end the subscription it accepted");
 
+                ep.receive_message(ControlMessage::Unsubscribe(crate::unsubscribe_of!(
+                    $unsub,
+                    peer_id()
+                )))
+                .expect("an UNSUBSCRIBE that crossed this endpoint's SUBSCRIBE_DONE");
                 ep.receive_unsubscribe(&crate::unsubscribe_of!($unsub, peer_id()))
-                    .expect_err("a subscription this endpoint had already ended was unsubscribed");
+                    .expect_err("a second UNSUBSCRIBE was taken");
+                still_running(&ep);
+            }
+
+            /// The SUBSCRIBE_DONE this endpoint builds carries the caller's
+            /// account of the subscription rather than a constant.
+            #[test]
+            fn the_done_carries_what_the_caller_passed() {
+                let mut ep = accepted();
+                crate::done_carries_the_callers_detail!($draft, ep, peer_id());
                 still_running(&ep);
             }
 

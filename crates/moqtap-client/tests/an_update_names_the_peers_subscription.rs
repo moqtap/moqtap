@@ -224,6 +224,31 @@ macro_rules! we_subscribe {
     };
 }
 
+/// What SUBSCRIBE_DONE carries besides its code and reason: a final location
+/// on draft-07, none here because nothing was published, and a stream count
+/// from draft-08.
+#[macro_export]
+macro_rules! done_detail {
+    (draft07) => {
+        None
+    };
+    ($draft:ident) => {
+        $crate::v(0)
+    };
+}
+
+/// The UNSUBSCRIBE the subscribing peer sends, under the name each draft gives
+/// the identifier.
+#[macro_export]
+macro_rules! peers_unsubscribe {
+    (draft11, $id:expr) => {
+        Unsubscribe { request_id: $id }
+    };
+    ($draft:ident, $id:expr) => {
+        Unsubscribe { subscribe_id: $id }
+    };
+}
+
 /// The setup parameters each draft requires. Draft-07 requires a ROLE of both
 /// endpoints and is the only one of the five that does.
 #[macro_export]
@@ -408,8 +433,8 @@ macro_rules! update_gates {
                 still_running(&ep);
             }
 
-            /// An update naming a subscription that has **ended** is refused
-            /// by the flow, not by the identifier.
+            /// An update naming a subscription the peer has **ended** is
+            /// refused by the flow, not by the identifier.
             ///
             /// The sentence is about an identifier that "has not existed
             /// within the Session", and an ended subscription existed. The
@@ -419,8 +444,8 @@ macro_rules! update_gates {
             #[test]
             fn an_update_for_an_ended_subscription_is_refused_by_the_flow() {
                 let mut ep = publishing();
-                ep.send_subscribe_done(peer_id(), $crate::v(0), Vec::new())
-                    .expect("end the subscription");
+                ep.receive_unsubscribe(&crate::peers_unsubscribe!($draft, peer_id()))
+                    .expect("the peer ends the subscription");
 
                 let err = ep
                     .receive_subscribe_update(&crate::peers_update!($updmsg, PEERS_FIRST))
@@ -429,6 +454,35 @@ macro_rules! update_gates {
                     matches!(err, EndpointError::Subscription(_)),
                     "an identifier the session has had should be refused by its flow, \
                      and was refused by {err:?}"
+                );
+                still_running(&ep);
+            }
+
+            /// An update that crossed this endpoint's SUBSCRIBE_DONE is taken,
+            /// until the peer's UNSUBSCRIBE says nothing more is on its way.
+            ///
+            /// The subscriber cannot know the subscription has ended until the
+            /// SUBSCRIBE_DONE arrives, so an update it sent before then is
+            /// ordinary traffic.
+            #[test]
+            fn an_update_that_crossed_the_publishers_done_is_taken() {
+                let mut ep = publishing();
+                ep.send_subscribe_done(peer_id(), $crate::v(0), crate::done_detail!($draft), Vec::new())
+                    .expect("end the subscription");
+
+                ep.receive_message(ControlMessage::SubscribeUpdate(crate::peers_update!(
+                    $updmsg,
+                    PEERS_FIRST
+                )))
+                .expect("an update that crossed the SUBSCRIBE_DONE");
+                ep.receive_unsubscribe(&crate::peers_unsubscribe!($draft, peer_id()))
+                    .expect("an UNSUBSCRIBE that crossed it too");
+                let err = ep
+                    .receive_subscribe_update(&crate::peers_update!($updmsg, PEERS_FIRST))
+                    .expect_err("an update after the peer's own UNSUBSCRIBE was taken");
+                assert!(
+                    matches!(err, EndpointError::Subscription(_)),
+                    "the refusal should come from the subscription's flow, and was {err:?}"
                 );
                 still_running(&ep);
             }

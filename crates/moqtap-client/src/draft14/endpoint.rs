@@ -7,7 +7,7 @@ use crate::draft14::namespace::{
     SubscribeNamespaceStateMachine,
 };
 use crate::draft14::publish::{
-    PublishError as PublishFlowError, PublishState, PublishStateMachine,
+    Late, PublishError as PublishFlowError, PublishState, PublishStateMachine,
 };
 use crate::draft14::session::request_id::{RequestIdAllocator, RequestIdError, Role};
 use crate::draft14::session::setup::{self, SetupError};
@@ -3347,10 +3347,16 @@ impl Endpoint {
     }
 
     /// Send a PUBLISH_DONE message (publisher finishing).
+    ///
+    /// `stream_count` is the number of data streams the subscription opened.
+    /// draft-14 Section 9.12: "If the publisher is unable to set Stream Count to
+    /// the exact number of streams opened for the subscription, it MUST set
+    /// Stream Count to 2^62 - 1."
     pub fn send_publish_done(
         &mut self,
         request_id: VarInt,
         status_code: VarInt,
+        stream_count: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<ControlMessage, EndpointError> {
         let id = request_id.into_inner();
@@ -3362,7 +3368,7 @@ impl Endpoint {
             return Ok(ControlMessage::PublishDone(PublishDone {
                 request_id,
                 status_code,
-                stream_count: VarInt::from_u64(0).unwrap(),
+                stream_count,
                 reason_phrase,
             }));
         }
@@ -3371,7 +3377,7 @@ impl Endpoint {
         Ok(ControlMessage::PublishDone(PublishDone {
             request_id,
             status_code,
-            stream_count: VarInt::from_u64(0).unwrap(),
+            stream_count,
             reason_phrase,
         }))
     }
@@ -3669,12 +3675,19 @@ impl PublishStateMachine {
         })
     }
 
-    /// Active -> Done (PUBLISH_DONE received from the offering peer).
+    /// Active -> Done (PUBLISH_DONE received from the offering peer), and `Done`
+    /// unchanged for the one that may cross this endpoint's UNSUBSCRIBE.
     pub fn on_publish_done_received(&mut self) -> Result<(), PublishFlowError> {
+        if self.late == Some(Late::Done) {
+            self.late = None;
+            return Ok(());
+        }
         self.on_publish_done_sent().map_err(|_| PublishFlowError::InvalidTransition {
             from: self.state(),
             event: "on_publish_done_received".to_string(),
-        })
+        })?;
+        self.late = None;
+        Ok(())
     }
 
     /// Active -> Done (UNSUBSCRIBE sent to the offering peer).
@@ -3685,18 +3698,27 @@ impl PublishStateMachine {
         self.on_publish_done_sent().map_err(|_| PublishFlowError::InvalidTransition {
             from: self.state(),
             event: "on_unsubscribe_sent".to_string(),
-        })
+        })?;
+        self.late = Some(Late::Done);
+        Ok(())
     }
 
-    /// Active -> Done (UNSUBSCRIBE received from the subscribing peer).
+    /// Active -> Done (UNSUBSCRIBE received from the subscribing peer), and
+    /// `Done` unchanged for the one that may cross this endpoint's PUBLISH_DONE.
     ///
     /// The mirror of the one above, on an offer this endpoint made rather than
     /// one it took. Both directions are held in this one map, so the event
     /// name is the only thing that says which of them was refused.
     pub fn on_unsubscribe_received(&mut self) -> Result<(), PublishFlowError> {
+        if self.late == Some(Late::Unsubscribe) {
+            self.late = None;
+            return Ok(());
+        }
         self.on_publish_done_sent().map_err(|_| PublishFlowError::InvalidTransition {
             from: self.state(),
             event: "on_unsubscribe_received".to_string(),
-        })
+        })?;
+        self.late = None;
+        Ok(())
     }
 }

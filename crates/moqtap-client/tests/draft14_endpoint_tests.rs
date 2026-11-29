@@ -523,7 +523,7 @@ fn endpoint_publish_done_lifecycle() {
         parameters: vec![],
     };
     ep.receive_publish_ok(&ok).unwrap();
-    let done = ep.send_publish_done(id, varint(0), vec![]).unwrap();
+    let done = ep.send_publish_done(id, varint(0), varint(0), vec![]).unwrap();
     assert!(matches!(done, ControlMessage::PublishDone(_)));
 }
 

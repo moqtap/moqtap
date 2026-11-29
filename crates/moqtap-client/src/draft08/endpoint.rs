@@ -1623,6 +1623,10 @@ impl Endpoint {
 
     /// Build the SUBSCRIBE_DONE ending a subscription this endpoint accepted.
     ///
+    /// `stream_count` is the number of data streams the subscription opened.
+    /// draft-08 Section 7.19: "Stream Count: An integer indicating the
+    /// number of data streams the publisher opened for this subscription."
+    ///
     /// # Errors
     ///
     /// [`EndpointError::UnknownSubscribe`] if the peer opened no subscription
@@ -1632,6 +1636,7 @@ impl Endpoint {
         &mut self,
         subscribe_id: VarInt,
         status_code: VarInt,
+        stream_count: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<ControlMessage, EndpointError> {
         let id = subscribe_id.into_inner();
@@ -1641,7 +1646,7 @@ impl Endpoint {
         Ok(ControlMessage::SubscribeDone(SubscribeDone {
             subscribe_id,
             status_code,
-            stream_count: VarInt::from_u64(0).unwrap(),
+            stream_count,
             reason_phrase,
         }))
     }

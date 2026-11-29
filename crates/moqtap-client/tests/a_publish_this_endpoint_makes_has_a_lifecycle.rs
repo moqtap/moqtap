@@ -159,7 +159,7 @@ macro_rules! publisher_ends {
         $ep.send_subscribe_done($id, $crate::v(0), $crate::v(0), Vec::new())
     };
     (publish_done, $ep:expr, $id:expr) => {
-        $ep.send_publish_done($id, $crate::v(0), Vec::new())
+        $ep.send_publish_done($id, $crate::v(0), $crate::v(0), Vec::new())
     };
 }
 

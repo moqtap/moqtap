@@ -1246,9 +1246,15 @@ impl Connection {
         &mut self,
         subscribe_id: VarInt,
         status_code: VarInt,
+        final_location: Option<Location>,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_subscribe_done(subscribe_id, status_code, reason_phrase)?;
+        let msg = self.endpoint.send_subscribe_done(
+            subscribe_id,
+            status_code,
+            final_location,
+            reason_phrase,
+        )?;
         self.send_control(&msg).await
     }
 

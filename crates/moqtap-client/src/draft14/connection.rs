@@ -1815,9 +1815,15 @@ impl Connection {
         &mut self,
         request_id: VarInt,
         status_code: VarInt,
+        stream_count: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_publish_done(request_id, status_code, reason_phrase)?;
+        let msg = self.endpoint.send_publish_done(
+            request_id,
+            status_code,
+            stream_count,
+            reason_phrase,
+        )?;
         self.send_control(&msg).await
     }
 

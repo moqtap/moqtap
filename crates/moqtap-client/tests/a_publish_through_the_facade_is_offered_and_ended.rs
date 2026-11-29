@@ -68,6 +68,10 @@ const ALIAS: u64 = 5;
 /// TRACK_ENDED, status code 0x2 on every draft from 12 to 22.
 const TRACK_ENDED: u64 = 0x2;
 
+/// The data streams the ended offer reports. Not 0, so a helper that writes 0
+/// itself is told apart from one that writes the caller's count.
+const STREAMS_OPENED: u64 = 3;
+
 fn namespace() -> TrackNamespace {
     TrackNamespace(vec![b"conformance".to_vec(), b"offered".to_vec()])
 }
@@ -270,7 +274,7 @@ async fn answer(conn: &mut AnyConnection, handle: &mut AnyRequest) -> String {
 async fn end(conn: &mut AnyConnection, handle: &mut AnyRequest) -> Result<(), String> {
     tokio::time::timeout(
         PATIENCE,
-        conn.publish_done(handle, v(TRACK_ENDED), v(0), b"probe complete".to_vec()),
+        conn.publish_done(handle, v(TRACK_ENDED), v(STREAMS_OPENED), b"probe complete".to_vec()),
     )
     .await
     .expect("the done did not finish")
@@ -378,7 +382,7 @@ macro_rules! control_stream_gates {
                             &[
                                 ("request_id", id.into_inner().to_string()),
                                 ("status_code", TRACK_ENDED.to_string()),
-                                ("stream_count", "0".to_string()),
+                                ("stream_count", STREAMS_OPENED.to_string()),
                             ],
                         ),
                     ],
@@ -691,7 +695,7 @@ macro_rules! request_stream_gates {
                             0x0B,
                             &[
                                 ("status_code", TRACK_ENDED.to_string()),
-                                ("stream_count", "0".to_string()),
+                                ("stream_count", STREAMS_OPENED.to_string()),
                             ],
                         ),
                     ],

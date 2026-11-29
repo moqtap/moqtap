@@ -491,6 +491,26 @@ macro_rules! inbound_publish_gates {
                 still_running(&ep);
             }
 
+            /// The publisher's SUBSCRIBE_DONE or PUBLISH_DONE that crossed this
+            /// endpoint's UNSUBSCRIBE is taken, once.
+            ///
+            /// The publisher cannot know the subscription has ended until the
+            /// UNSUBSCRIBE arrives, so a SUBSCRIBE_DONE or PUBLISH_DONE it sent
+            /// before then is ordinary traffic. Nothing follows that one, so a
+            /// second is refused.
+            #[test]
+            fn a_done_that_crossed_this_endpoints_unsubscribe_is_taken() {
+                let mut ep = accepted();
+                ep.unsubscribe(peer_id()).expect("UNSUBSCRIBE for an accepted offer");
+
+                crate::publisher_ends!($ends, ep, peer_id()).expect(
+                    "a SUBSCRIBE_DONE or PUBLISH_DONE that crossed this endpoint's UNSUBSCRIBE",
+                );
+                crate::publisher_ends!($ends, ep, peer_id())
+                    .expect_err("a second SUBSCRIBE_DONE or PUBLISH_DONE was taken");
+                still_running(&ep);
+            }
+
             /// The publisher ends an accepted offer, and nothing follows it.
             ///
             /// The other end of the same subscription, and the message that

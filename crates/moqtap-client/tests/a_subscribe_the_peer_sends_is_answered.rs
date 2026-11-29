@@ -147,19 +147,47 @@ macro_rules! we_refuse {
 }
 
 /// The message the publisher ends the subscription with, which drafts 14 and
-/// later renamed and drafts 15 and later gave an explicit stream count.
+/// later renamed.
 #[macro_export]
 macro_rules! we_finish {
     (subscribe_done, $ep:expr, $id:expr) => {
-        $ep.send_subscribe_done($crate::v($id), $crate::v(0), $crate::v(0), Vec::new())
+        $ep.send_subscribe_done(
+            $crate::v($id),
+            $crate::v(0),
+            $crate::v($crate::STREAMS_OPENED),
+            Vec::new(),
+        )
     };
     (publish_done, $ep:expr, $id:expr) => {
-        $ep.send_publish_done($crate::v($id), $crate::v(0), Vec::new())
-    };
-    (publish_done_count, $ep:expr, $id:expr) => {
-        $ep.send_publish_done($crate::v($id), $crate::v(0), $crate::v(0), Vec::new())
+        $ep.send_publish_done(
+            $crate::v($id),
+            $crate::v(0),
+            $crate::v($crate::STREAMS_OPENED),
+            Vec::new(),
+        )
     };
 }
+
+/// The stream count in the message `we_finish` built.
+#[macro_export]
+macro_rules! stream_count_of {
+    (subscribe_done, $msg:expr) => {
+        match $msg {
+            ControlMessage::SubscribeDone(done) => done.stream_count,
+            other => panic!("not a SUBSCRIBE_DONE: {other:?}"),
+        }
+    };
+    (publish_done, $msg:expr) => {
+        match $msg {
+            ControlMessage::PublishDone(done) => done.stream_count,
+            other => panic!("not a PUBLISH_DONE: {other:?}"),
+        }
+    };
+}
+
+/// The data streams a finished subscription reports. Not 0, so a helper that
+/// writes 0 itself is told apart from one that writes the caller's count.
+const STREAMS_OPENED: u64 = 3;
 
 /// SETUP, in the two shapes it takes across the five drafts: the version is
 /// negotiated in the message up to draft-14 and in the ALPN afterwards.
@@ -358,20 +386,42 @@ macro_rules! inbound_subscribe_gates {
                 still_running(&ep);
             }
 
-            /// The publisher ends an accepted subscription, and nothing
-            /// follows it.
+            /// The publisher ends an accepted subscription, and the one
+            /// UNSUBSCRIBE that crossed its SUBSCRIBE_DONE or PUBLISH_DONE is
+            /// taken.
             ///
-            /// The other end of the same subscription, and the message that
-            /// carries it is one this endpoint sends rather than receives -
-            /// which is a different route into the same record.
+            /// The subscriber cannot know the subscription has ended until the
+            /// SUBSCRIBE_DONE or PUBLISH_DONE arrives, so an UNSUBSCRIBE it sent
+            /// before then is ordinary traffic. Nothing follows that one, so a
+            /// second is refused.
             #[test]
             fn an_accepted_subscribe_is_ended_by_the_publisher() {
                 let mut ep = accepted();
                 crate::we_finish!($finish, ep, PEERS_FIRST)
                     .expect("the publisher could not end the subscription it accepted");
 
+                ep.receive_message(ControlMessage::Unsubscribe(Unsubscribe {
+                    request_id: peer_id(),
+                }))
+                .expect(
+                    "an UNSUBSCRIBE that crossed this endpoint's SUBSCRIBE_DONE or PUBLISH_DONE",
+                );
                 ep.receive_unsubscribe(&Unsubscribe { request_id: peer_id() })
-                    .expect_err("a subscription this endpoint had already ended was unsubscribed");
+                    .expect_err("a second UNSUBSCRIBE was taken");
+                still_running(&ep);
+            }
+
+            /// The SUBSCRIBE_DONE or PUBLISH_DONE carries the caller's stream
+            /// count rather than a constant.
+            #[test]
+            fn the_done_carries_the_callers_stream_count() {
+                let mut ep = accepted();
+                let msg =
+                    crate::we_finish!($finish, ep, PEERS_FIRST).expect("end the subscription");
+                assert_eq!(
+                    crate::stream_count_of!($finish, msg),
+                    $crate::v($crate::STREAMS_OPENED)
+                );
                 still_running(&ep);
             }
 
@@ -478,7 +528,7 @@ inbound_subscribe_gates!(
     bare,
     params,
     request_error,
-    publish_done_count,
+    publish_done,
     "5.1"
 );
-inbound_subscribe_gates!(draft16, "draft16", 0, alpn, bare, ext, retry, publish_done_count, "5.1");
+inbound_subscribe_gates!(draft16, "draft16", 0, alpn, bare, ext, retry, publish_done, "5.1");

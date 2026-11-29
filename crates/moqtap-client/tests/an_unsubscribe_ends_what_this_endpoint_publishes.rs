@@ -264,10 +264,7 @@ macro_rules! we_end {
     (subscribe_done, $ep:expr, $id:expr) => {
         $ep.send_subscribe_done($id, $crate::v(0), $crate::v(0), Vec::new()).map(|_| ())
     };
-    (publish_done_3, $ep:expr, $id:expr) => {
-        $ep.send_publish_done($id, $crate::v(0), Vec::new()).map(|_| ())
-    };
-    (publish_done_4, $ep:expr, $id:expr) => {
+    (publish_done, $ep:expr, $id:expr) => {
         $ep.send_publish_done($id, $crate::v(0), $crate::v(0), Vec::new()).map(|_| ())
     };
 }
@@ -369,6 +366,28 @@ macro_rules! unsubscribe_gates {
                 assert!(
                     matches!(again, Err(EndpointError::PublishFlow(_))),
                     "the subscription was already over, and instead: {again:?}"
+                );
+                still_running(&ep);
+            }
+
+            /// The subscriber's UNSUBSCRIBE that crossed this endpoint's
+            /// SUBSCRIBE_DONE or PUBLISH_DONE is taken, once.
+            ///
+            /// The subscriber cannot know the subscription has ended until the
+            /// SUBSCRIBE_DONE or PUBLISH_DONE arrives, so an UNSUBSCRIBE it sent
+            /// before then is ordinary traffic. Nothing follows that one, so a
+            /// second is refused.
+            #[test]
+            fn an_unsubscribe_that_crossed_this_endpoints_done_is_taken() {
+                let mut ep = publishing();
+                crate::we_end!($end, ep, ours()).expect("this endpoint ends its offer");
+
+                ep.receive_message(ControlMessage::Unsubscribe(Unsubscribe { request_id: ours() }))
+                    .expect("an UNSUBSCRIBE that crossed the SUBSCRIBE_DONE or PUBLISH_DONE");
+                let again = unsubscribe(&mut ep, ours());
+                assert!(
+                    matches!(again, Err(EndpointError::PublishFlow(_))),
+                    "a second UNSUBSCRIBE was taken, and instead: {again:?}"
                 );
                 still_running(&ep);
             }
@@ -510,7 +529,7 @@ unsubscribe_gates!(
     location,
     rich,
     location,
-    publish_done_3,
+    publish_done,
     "9.11"
 );
 unsubscribe_gates!(
@@ -522,7 +541,7 @@ unsubscribe_gates!(
     params,
     plain,
     params,
-    publish_done_4,
+    publish_done,
     "9.12"
 );
-unsubscribe_gates!(draft16, "draft16", 0, alpn, ext, params, ext, params, publish_done_4, "9.12");
+unsubscribe_gates!(draft16, "draft16", 0, alpn, ext, params, ext, params, publish_done, "9.12");
