@@ -1208,15 +1208,24 @@ impl Connection {
     }
 
     /// Accept a subscription the peer opened, sending SUBSCRIBE_OK.
+    ///
+    /// `largest_location` is the largest object published on the track, and
+    /// `None` when none has been.
     pub async fn subscribe_ok(
         &mut self,
         subscribe_id: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
+        largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<(), ConnectionError> {
-        let msg =
-            self.endpoint.send_subscribe_ok(subscribe_id, expires, group_order, parameters)?;
+        let msg = self.endpoint.send_subscribe_ok(
+            subscribe_id,
+            expires,
+            group_order,
+            largest_location,
+            parameters,
+        )?;
         self.send_control(&msg).await
     }
 

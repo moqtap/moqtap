@@ -10,12 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking.** On drafts 08-11, `send_subscribe_done(id, status_code, reason_phrase)` and `Connection::subscribe_done` become `send_subscribe_done(id, status_code, stream_count, reason_phrase)`; on draft-14, `send_publish_done` and `Connection::publish_done` gain the same `stream_count`. On draft-07, `send_subscribe_done` and `Connection::subscribe_done` take a `final_location: Option<Location>` in that place. The other drafts and `AnyConnection::publish_done` are unchanged.
+- **Breaking.** On drafts 07-14, `send_subscribe_ok(…, group_order, parameters)` and `Connection::subscribe_ok` become `send_subscribe_ok(…, group_order, largest_location, parameters)`, with `largest_location: Option<Location>`; on drafts 13-14, `send_track_status_ok` and `Connection::track_status_ok` gain the same argument. `AnyConnection::accept_subscribe` is unchanged and passes `None`.
 
 ### Fixed
 
 - Drafts 11-13: a server's SETUP carrying PATH was refused, but the session closed with code 0. It now closes with INVALID_PATH (0x8).
 - Drafts 07-11 and 14: SUBSCRIBE_DONE and PUBLISH_DONE wrote Stream Count 0 (ContentExists 0 on draft-07), including through `AnyConnection::publish_done` on draft-14. They now write what the caller passes.
 - Drafts 07-16: an UNSUBSCRIBE or update that crossed this endpoint's own SUBSCRIBE_DONE or PUBLISH_DONE, or on drafts 12-16 a PUBLISH_DONE or SUBSCRIBE_DONE that crossed its UNSUBSCRIBE, was refused as an invalid transition. One crossing UNSUBSCRIBE, SUBSCRIBE_DONE or PUBLISH_DONE is now accepted, and updates up to it.
+- Drafts 07-14: SUBSCRIBE_OK, and TRACK_STATUS_OK on drafts 13-14, wrote Content Exists 0 whatever the track had published. They now write the caller's largest location.
 
 ## [0.16.0] - 2026-11-20
 

@@ -158,6 +158,34 @@ macro_rules! done_carries_the_callers_detail {
     }};
 }
 
+/// SUBSCRIBE_OK carries the largest location the caller passed: as a Group ID
+/// and an Object ID through draft-10, and as one Location on draft-11.
+#[macro_export]
+macro_rules! ok_carries_the_callers_largest {
+    (draft11, $ep:expr, $id:expr) => {{
+        let at = Location { group: $crate::v(4), object: $crate::v(9) };
+        let msg = $ep
+            .send_subscribe_ok($id, $crate::v(0), GroupOrder::Ascending, Some(at), Vec::new())
+            .expect("accept the subscription");
+        let ControlMessage::SubscribeOk(ok) = msg else {
+            panic!("not a SUBSCRIBE_OK: {msg:?}");
+        };
+        assert_eq!(ok.content_exists, ContentExists::HasLargestLocation);
+        assert_eq!(ok.largest_location, Some(at));
+    }};
+    ($draft:ident, $ep:expr, $id:expr) => {{
+        let at = Location { group: $crate::v(4), object: $crate::v(9) };
+        let msg = $ep
+            .send_subscribe_ok($id, $crate::v(0), GroupOrder::Ascending, Some(at), Vec::new())
+            .expect("accept the subscription");
+        let ControlMessage::SubscribeOk(ok) = msg else {
+            panic!("not a SUBSCRIBE_OK: {msg:?}");
+        };
+        assert_eq!(ok.content_exists, ContentExists::HasLargestLocation);
+        assert_eq!((ok.largest_group_id, ok.largest_object_id), (Some(at.group), Some(at.object)));
+    }};
+}
+
 /// The setup parameters each draft requires. Draft-07 requires a ROLE of both
 /// endpoints and is the only one of the five that does.
 #[macro_export]
@@ -239,8 +267,14 @@ macro_rules! inbound_subscribe_gates {
             /// An endpoint that has accepted the peer's SUBSCRIBE.
             fn accepted() -> Endpoint {
                 let mut ep = subscribed();
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect("accept the subscription");
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect("accept the subscription");
                 ep
             }
 
@@ -274,10 +308,14 @@ macro_rules! inbound_subscribe_gates {
                 )))
                 .expect("the peer's SUBSCRIBE");
 
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect(
-                        "the SUBSCRIBE that arrived on the control stream could not be answered",
-                    );
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect("the SUBSCRIBE that arrived on the control stream could not be answered");
                 still_running(&ep);
             }
 
@@ -290,6 +328,7 @@ macro_rules! inbound_subscribe_gates {
                         $crate::v(NEVER_USED),
                         $crate::v(0),
                         GroupOrder::Ascending,
+                        None,
                         Vec::new(),
                     )
                     .expect_err("a SUBSCRIBE_OK was built for a request that never arrived");
@@ -304,8 +343,14 @@ macro_rules! inbound_subscribe_gates {
             #[test]
             fn a_second_acceptance_is_refused() {
                 let mut ep = accepted();
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect_err("a second SUBSCRIBE_OK was sent for one SUBSCRIBE");
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect_err("a second SUBSCRIBE_OK was sent for one SUBSCRIBE");
                 still_running(&ep);
             }
 
@@ -320,8 +365,14 @@ macro_rules! inbound_subscribe_gates {
                 ep.send_subscribe_error(peer_id(), $crate::v(1), b"no".to_vec(), $crate::v(ALIAS))
                     .expect("reject the subscription");
 
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect_err("a SUBSCRIBE was accepted after it had been rejected");
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect_err("a SUBSCRIBE was accepted after it had been rejected");
                 still_running(&ep);
             }
 
@@ -407,6 +458,16 @@ macro_rules! inbound_subscribe_gates {
                 still_running(&ep);
             }
 
+            /// The SUBSCRIBE_OK this endpoint builds carries the largest
+            /// location the caller passed, rather than saying the track has
+            /// no content.
+            #[test]
+            fn the_ok_carries_the_callers_largest_location() {
+                let mut ep = subscribed();
+                crate::ok_carries_the_callers_largest!($draft, ep, peer_id());
+                still_running(&ep);
+            }
+
             /// Two subscriptions from the peer are answered independently.
             #[test]
             fn two_subscriptions_from_the_peer_are_answered_apart() {
@@ -419,12 +480,19 @@ macro_rules! inbound_subscribe_gates {
                 ))
                 .expect("the peer's second SUBSCRIBE");
 
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect("the first subscription could not be accepted");
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect("the first subscription could not be accepted");
                 ep.send_subscribe_ok(
                     $crate::v(PEERS_SECOND),
                     $crate::v(0),
                     GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .expect("the second subscription could not be accepted");

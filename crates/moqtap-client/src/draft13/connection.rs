@@ -1432,12 +1432,16 @@ impl Connection {
     /// The endpoint refuses an alias a live track of its own already holds and
     /// refuses a second answer to one SUBSCRIBE, so nothing is written on the
     /// wire when it does either.
+    ///
+    /// `largest_location` is the largest object published on the track, and
+    /// `None` when none has been.
     pub async fn subscribe_ok(
         &mut self,
         request_id: VarInt,
         track_alias: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
+        largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<(), ConnectionError> {
         let msg = self.endpoint.send_subscribe_ok(
@@ -1445,6 +1449,7 @@ impl Connection {
             track_alias,
             expires,
             group_order,
+            largest_location,
             parameters,
         )?;
         self.send_control(&msg).await
@@ -1849,15 +1854,24 @@ impl Connection {
     /// The endpoint refuses a second answer to one request, so nothing is
     /// written on the wire when it does. It also chooses the Track Alias the
     /// message carries, because the draft leaves only one value open.
+    ///
+    /// `largest_location` is the largest object published on the track, and
+    /// `None` when none has been.
     pub async fn track_status_ok(
         &mut self,
         request_id: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
+        largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<(), ConnectionError> {
-        let msg =
-            self.endpoint.send_track_status_ok(request_id, expires, group_order, parameters)?;
+        let msg = self.endpoint.send_track_status_ok(
+            request_id,
+            expires,
+            group_order,
+            largest_location,
+            parameters,
+        )?;
         self.send_control(&msg).await
     }
 

@@ -1894,6 +1894,12 @@ impl Endpoint {
     /// Build the SUBSCRIBE_OK accepting a subscription the peer opened, giving
     /// its track a Track Alias.
     ///
+    /// `largest_location` is the largest object published on the track, and
+    /// `None` when none has been.
+    ///
+    /// draft-12 Section 8.8: "Content Exists: 1 if an object has been
+    /// published on this track, 0 if not."
+    ///
     /// # Errors
     ///
     /// [`EndpointError::UnknownRequest`] if the peer opened no subscription
@@ -1907,6 +1913,7 @@ impl Endpoint {
         track_alias: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
+        largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<ControlMessage, EndpointError> {
         let id = request_id.into_inner();
@@ -1928,8 +1935,12 @@ impl Endpoint {
             track_alias,
             expires,
             group_order,
-            content_exists: ContentExists::NoLargestLocation,
-            largest_location: None,
+            content_exists: if largest_location.is_some() {
+                ContentExists::HasLargestLocation
+            } else {
+                ContentExists::NoLargestLocation
+            },
+            largest_location,
             parameters,
         }))
     }

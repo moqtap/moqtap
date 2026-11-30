@@ -6270,10 +6270,10 @@ impl AnyConnection {
     /// this build carries**.
     ///
     /// `request` is the handle from [`AnyArrival::Subscribe`]. What the unified
-    /// shape cannot express is defaulted: no expiry, ascending group order, and
-    /// no parameters, properties or track extensions — every draft's own
-    /// `Connection::subscribe_ok` is reachable through the variant for a
-    /// responder that wants any of them.
+    /// shape cannot express is defaulted: no expiry, ascending group order, no
+    /// largest location, and no parameters, properties or track extensions —
+    /// every draft's own `Connection::subscribe_ok` is reachable through the
+    /// variant for a responder that wants any of them.
     ///
     /// # The Track Alias, and why it *is* an argument here
     ///
@@ -6326,6 +6326,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6336,6 +6337,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6346,6 +6348,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6356,6 +6359,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6366,6 +6370,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6379,6 +6384,7 @@ impl AnyConnection {
                     track_alias,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6390,6 +6396,7 @@ impl AnyConnection {
                     track_alias,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await
@@ -6401,6 +6408,7 @@ impl AnyConnection {
                     track_alias,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
+                    None,
                     Vec::new(),
                 )
                 .await

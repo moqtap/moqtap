@@ -338,8 +338,14 @@ macro_rules! publisher_alias_gates {
                 let mut ep = active();
                 ep.receive_subscribe(&crate::peer_subscribe!($submsg, PEERS_FIRST, ALIAS, ALPHA))
                     .expect("the peer's first SUBSCRIBE");
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect("accept the subscription");
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect("accept the subscription");
                 ep.receive_unsubscribe(&crate::peer_unsubscribes!($unsub, peer_id()))
                     .expect("the peer's UNSUBSCRIBE");
 
@@ -524,8 +530,14 @@ macro_rules! publisher_alias_gates {
                 let mut ep = active();
                 ep.receive_subscribe(&crate::peer_subscribe!($submsg, PEERS_FIRST, 0, ALPHA))
                     .expect("the peer's SUBSCRIBE under alias 0");
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
-                    .expect("accept the subscription");
+                ep.send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    None,
+                    Vec::new(),
+                )
+                .expect("accept the subscription");
                 assert_eq!(
                     ep.next_free_track_alias().into_inner(),
                     1,

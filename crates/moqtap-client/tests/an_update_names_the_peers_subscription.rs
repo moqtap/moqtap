@@ -336,7 +336,7 @@ macro_rules! update_gates {
                 let mut ep = active();
                 ep.receive_subscribe(&crate::peers_subscribe!($submsg, PEERS_FIRST, ALIAS, ALPHA))
                     .expect("the peer's SUBSCRIBE");
-                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, Vec::new())
+                ep.send_subscribe_ok(peer_id(), $crate::v(0), GroupOrder::Ascending, None, Vec::new())
                     .expect("accept the subscription");
                 ep
             }

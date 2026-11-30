@@ -150,11 +150,43 @@ macro_rules! we_answer {
 #[macro_export]
 macro_rules! we_accept {
     (named, $ep:expr, $id:expr) => {
-        $ep.send_track_status_ok($crate::v($id), $crate::v(0), GroupOrder::Ascending, vec![])
+        $ep.send_track_status_ok($crate::v($id), $crate::v(0), GroupOrder::Ascending, None, vec![])
     };
     (request, $ep:expr, $id:expr) => {
         $ep.send_request_ok($crate::v($id), Vec::new())
     };
+}
+
+/// The gate on TRACK_STATUS_OK's largest location, on the drafts that have the
+/// message. From draft-15 the answer is REQUEST_OK, whose LARGEST_OBJECT
+/// parameter the caller writes itself.
+#[macro_export]
+macro_rules! largest_location_gate {
+    (named) => {
+        /// The TRACK_STATUS_OK this endpoint builds carries the largest
+        /// location the caller passed, rather than saying the track has no
+        /// content.
+        #[test]
+        fn the_ok_carries_the_callers_largest_location() {
+            let mut ep = asked();
+            let at = Location { group: $crate::v(4), object: $crate::v(9) };
+            let msg = ep
+                .send_track_status_ok(
+                    $crate::v(PEERS_ID),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    Some(at),
+                    vec![],
+                )
+                .expect("accept the request");
+            let ControlMessage::TrackStatusOk(ok) = msg else {
+                panic!("not a TRACK_STATUS_OK: {msg:?}");
+            };
+            assert_eq!(ok.content_exists, ContentExists::HasLargestLocation);
+            assert_eq!(ok.largest_location, Some(at));
+        }
+    };
+    ($accept:tt) => {};
 }
 
 /// Refusing one. Draft-16's REQUEST_ERROR carries a retry interval the one
@@ -660,6 +692,8 @@ macro_rules! two_answer_gates {
                 );
             }
 
+            crate::largest_location_gate!($accept);
+
             /// Refusing it answers it too.
             #[test]
             fn refusing_a_track_status_answers_it() {
@@ -875,6 +909,7 @@ macro_rules! alias_carve_out_gates {
                     crate::v(0),
                     crate::v(0),
                     GroupOrder::Ascending,
+                    None,
                     vec![],
                 )
                 .expect("accepting it binds Track Alias 0 to that track");

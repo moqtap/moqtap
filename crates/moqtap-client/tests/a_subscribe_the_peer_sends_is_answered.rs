@@ -121,6 +121,7 @@ macro_rules! we_accept {
             $crate::v($alias),
             $crate::v(0),
             GroupOrder::Ascending,
+            None,
             Vec::new(),
         )
     };
@@ -166,6 +167,39 @@ macro_rules! we_finish {
             Vec::new(),
         )
     };
+}
+
+/// The gate on SUBSCRIBE_OK's largest location, on the drafts whose message
+/// has the field. Draft-15 moved it into the LARGEST_OBJECT parameter, which
+/// the caller writes itself.
+#[macro_export]
+macro_rules! largest_location_gate {
+    (expires) => {
+        /// The SUBSCRIBE_OK this endpoint builds carries the largest location
+        /// the caller passed, rather than saying the track has no content.
+        #[test]
+        fn the_ok_carries_the_callers_largest_location() {
+            let mut ep = subscribed();
+            let at = Location { group: $crate::v(4), object: $crate::v(9) };
+            let msg = ep
+                .send_subscribe_ok(
+                    peer_id(),
+                    $crate::v(ALIAS),
+                    $crate::v(0),
+                    GroupOrder::Ascending,
+                    Some(at),
+                    Vec::new(),
+                )
+                .expect("accept the subscription");
+            let ControlMessage::SubscribeOk(ok) = msg else {
+                panic!("not a SUBSCRIBE_OK: {msg:?}");
+            };
+            assert_eq!(ok.content_exists, ContentExists::HasLargestLocation);
+            assert_eq!(ok.largest_location, Some(at));
+            still_running(&ep);
+        }
+    };
+    ($accept:tt) => {};
 }
 
 /// The stream count in the message `we_finish` built.
@@ -424,6 +458,8 @@ macro_rules! inbound_subscribe_gates {
                 );
                 still_running(&ep);
             }
+
+            crate::largest_location_gate!($accept);
 
             /// Two subscriptions from the peer are answered independently.
             #[test]

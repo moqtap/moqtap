@@ -226,7 +226,7 @@ macro_rules! wire_answer {
         $conn.track_status(v($id), v(0), Location { group: v(0), object: v(0) }, Vec::new())
     };
     (named, $conn:expr, $id:expr, $ns:expr, $nm:expr) => {
-        $conn.track_status_ok(v($id), v(0), GroupOrder::Ascending, Vec::new())
+        $conn.track_status_ok(v($id), v(0), GroupOrder::Ascending, None, Vec::new())
     };
     (request, $conn:expr, $id:expr, $ns:expr, $nm:expr) => {
         $conn.request_ok(v($id), Vec::new())

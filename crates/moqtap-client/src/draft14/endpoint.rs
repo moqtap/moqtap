@@ -1883,6 +1883,12 @@ impl Endpoint {
     /// Build the SUBSCRIBE_OK accepting a subscription the peer opened, giving
     /// its track a Track Alias.
     ///
+    /// `largest_location` is the largest object published on the track, and
+    /// `None` when none has been.
+    ///
+    /// draft-14 Section 9.8: "Content Exists: 1 if an object has been
+    /// published on this track, 0 if not."
+    ///
     /// # Errors
     ///
     /// [`EndpointError::UnknownRequest`] if the peer opened no subscription
@@ -1897,6 +1903,7 @@ impl Endpoint {
         track_alias: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
+        largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<ControlMessage, EndpointError> {
         let id = request_id.into_inner();
@@ -1918,8 +1925,12 @@ impl Endpoint {
             track_alias,
             expires,
             group_order,
-            content_exists: ContentExists::NoLargestLocation,
-            largest_location: None,
+            content_exists: if largest_location.is_some() {
+                ContentExists::HasLargestLocation
+            } else {
+                ContentExists::NoLargestLocation
+            },
+            largest_location,
             parameters,
         }))
     }
@@ -3174,6 +3185,12 @@ impl Endpoint {
     /// here consults that table and nothing here adds to it. An alias that
     /// names no track cannot collide with one that does.
     ///
+    /// `largest_location` is filled in as SUBSCRIBE_OK's is: the largest
+    /// object published on the track, and `None` when none has been.
+    ///
+    /// draft-14 Section 9.21: "The publisher populates the fields of
+    /// TRACK_STATUS_OK exactly as it would have populated a SUBSCRIBE_OK".
+    ///
     /// # Errors
     ///
     /// [`EndpointError::UnknownRequest`] if the peer has asked nothing under
@@ -3184,6 +3201,7 @@ impl Endpoint {
         request_id: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
+        largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<ControlMessage, EndpointError> {
         let id = request_id.into_inner();
@@ -3195,8 +3213,12 @@ impl Endpoint {
             track_alias: VarInt::from_u64(0).expect("0 fits in VarInt"),
             expires,
             group_order,
-            content_exists: ContentExists::NoLargestLocation,
-            largest_location: None,
+            content_exists: if largest_location.is_some() {
+                ContentExists::HasLargestLocation
+            } else {
+                ContentExists::NoLargestLocation
+            },
+            largest_location,
             parameters,
         }))
     }

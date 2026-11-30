@@ -153,7 +153,7 @@ macro_rules! peers_subscribe {
 #[macro_export]
 macro_rules! we_subscribe_ok {
     (expires_only, $ep:expr, $id:expr, $alias:expr) => {
-        $ep.send_subscribe_ok($crate::v($id), $crate::v(0), GroupOrder::Ascending, Vec::new())
+        $ep.send_subscribe_ok($crate::v($id), $crate::v(0), GroupOrder::Ascending, None, Vec::new())
     };
     (with_alias, $ep:expr, $id:expr, $alias:expr) => {
         $ep.send_subscribe_ok(
@@ -161,6 +161,7 @@ macro_rules! we_subscribe_ok {
             $crate::v($alias),
             $crate::v(0),
             GroupOrder::Ascending,
+            None,
             Vec::new(),
         )
     };
