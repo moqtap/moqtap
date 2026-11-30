@@ -15,7 +15,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const SOURCE: &str = "enc-test-1";
-const KEY: &str = "mqt_sk_AAAAtestkeybody_testmac";
+const KEY: &str =
+    "mqt_sk_aeaaaaaaabww64lumfyc23lpnzuxi33sfv2hizltoqwwwzlzfvzwky3smv2cc_orsxg5bnnvqwgljq";
 
 /// Answers each `CONNECT` with `status`, then relays bytes both ways. Keeps
 /// the request heads it read.

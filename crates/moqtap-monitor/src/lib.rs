@@ -87,7 +87,10 @@ pub const DEFAULT_BUFFER_BYTES: usize = upload::DEFAULT_BUFFER_BYTES;
 
 const KEY_PREFIX: &str = "mqt_sk_";
 const BROWSER_KEY_PREFIX: &str = "mqt_pk_";
-const MAX_KEY_BYTES: usize = 512;
+/// A source key's body: version, key generation, issue time, id and secret.
+const KEY_BODY_BYTES: usize = 38;
+const KEY_MAC_BYTES: usize = 10;
+const KEY_VERSION: u8 = 1;
 
 /// How an object is delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -172,8 +175,8 @@ pub enum Error {
         "this is a browser ingest key (mqt_pk_), for @moqtap/monitor-browser; a source needs a source key (mqt_sk_)"
     )]
     BrowserKey,
-    /// The key is not a source key.
-    #[error("the key is not a source key (mqt_sk_)")]
+    /// The key is not a well-formed source key.
+    #[error("the key is not a source key (mqt_sk_) as the portal issues it")]
     InvalidKey,
     /// The endpoint is not an `https` origin, or an `http` one on a loopback host.
     #[error("the endpoint must be an https origin, or http on a loopback host")]
@@ -260,8 +263,9 @@ pub struct Stats {
     pub bodies_queued: usize,
     /// Bytes of the bodies waiting.
     pub bytes_queued: usize,
-    /// Bodies given up: past the buffer, refused for good by ingest, or not
-    /// accepted at once with buffering off.
+    /// Bodies given up: past the buffer, refused for good by ingest, not
+    /// accepted at once with buffering off, or unsent, sealed or not, at the
+    /// shutdown timeout.
     pub bodies_lost: u64,
     /// Reports not sent because they were past a memory bound.
     pub dropped: u64,
@@ -326,10 +330,10 @@ impl MonitorBuilder {
         self
     }
 
-    /// The bytes of sealed bodies kept while ingest cannot be reached or
-    /// refuses them. Defaults to [`DEFAULT_BUFFER_BYTES`]; past it, the
-    /// oldest body is given up. 0 turns buffering off: a body that is not
-    /// accepted at once is given up.
+    /// The bytes of sealed bodies kept in memory while ingest cannot be
+    /// reached or refuses them. Defaults to [`DEFAULT_BUFFER_BYTES`]; past
+    /// it, the oldest body is given up. 0 turns buffering off: a body that is
+    /// not accepted at once is given up.
     pub fn buffer_bytes(mut self, bytes: usize) -> Self {
         self.buffer_bytes = bytes;
         self
@@ -397,10 +401,7 @@ impl MonitorBuilder {
         if self.key.starts_with(BROWSER_KEY_PREFIX) {
             return Err(Error::BrowserKey);
         }
-        let key_ok = self.key.starts_with(KEY_PREFIX)
-            && self.key.len() <= MAX_KEY_BYTES
-            && self.key.bytes().all(|b| b.is_ascii_graphic());
-        if !key_ok {
+        if !valid_key(&self.key) {
             return Err(Error::InvalidKey);
         }
         if self.interval_checked
@@ -417,7 +418,7 @@ impl MonitorBuilder {
         let endpoint = endpoint_origin(&self.endpoint).ok_or(Error::InvalidEndpoint)?;
         let proxy = egress::route(&endpoint, &self.proxy, |name| std::env::var(name).ok())?;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
-        let client = egress::client(proxy, self.roots.as_deref())
+        let client = egress::client(proxy, self.roots.as_deref(), self.clock.clone())
             .map_err(|e| Error::Setup(e.to_string()))?;
         let mut id = [0u8; 16];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
@@ -426,7 +427,7 @@ impl MonitorBuilder {
         let clock = self.clock.map_or(Clock::System, Clock::Manual);
         let res_us = clock.resolution_us();
         let (start, wall) = clock.now_and_wall();
-        let mut collector = Collector::new(self.interval.as_millis() as u64);
+        let mut collector = Collector::new(self.sample_target.is_some());
         collector.observe(0, wall);
         let shared = Arc::new(Shared {
             cfg: Config {
@@ -452,10 +453,12 @@ impl MonitorBuilder {
             kick: Notify::new(),
             directive_changed: Notify::new(),
             shutting_down: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
             sealer_done: AtomicBool::new(false),
             shutdown: Notify::new(),
         });
         shared.clock.sealer_started();
+        shared.clock.sender_started();
         let sealer = runtime.spawn(upload::sealer(Arc::clone(&shared)));
         let sender = runtime.spawn(upload::sender(Arc::clone(&shared), client));
         Ok(Monitor { shared, sealer: Some(sealer), sender: Some(sender) })
@@ -465,9 +468,9 @@ impl MonitorBuilder {
 /// One source's monitor.
 ///
 /// Call [`Monitor::shutdown`] before the process exits: it seals the final
-/// body and sends what is buffered. Dropping the monitor only asks the
-/// background tasks to finish, without waiting; whatever they have not sent
-/// when the runtime stops is lost.
+/// body and sends what is buffered. Dropping the monitor stops it without
+/// waiting: it sends no final body, whatever is unsent is lost, and its
+/// connections refuse reports as closed.
 pub struct Monitor {
     shared: Arc<Shared>,
     sealer: Option<JoinHandle<()>>,
@@ -540,33 +543,81 @@ impl Monitor {
 
     /// Seal the final body, then send everything buffered, waiting at most
     /// `timeout`. Call it before the process exits: whatever is unsent when
-    /// the timeout passes is lost.
+    /// the timeout passes, sealed or not, is given up and counted in
+    /// [`Stats::bodies_lost`].
     pub async fn shutdown(mut self, timeout: Duration) -> Stats {
         self.signal_shutdown();
         let deadline = self.shared.clock.now() + timeout;
-        for task in [self.sealer.take(), self.sender.take()].into_iter().flatten() {
-            let abort = task.abort_handle();
-            if self.shared.clock.until(deadline, task).await.is_none() {
-                abort.abort();
+        for mut task in [self.sealer.take(), self.sender.take()].into_iter().flatten() {
+            if self.shared.clock.until(deadline, &mut task).await.is_none() {
+                task.abort();
+                let _ = task.await;
             }
         }
-        self.shared.outbox().state = State::ShutDown;
+        self.shared.clock.sealer_done();
+        self.shared.clock.sender_done();
+        let unpacked = self.shared.collector().stop();
+        let mut o = self.shared.outbox();
+        o.lost += unpacked;
+        o.give_up_all();
+        o.state = State::ShutDown;
+        drop(o);
         stats(&self.shared)
     }
 
     fn signal_shutdown(&self) {
         self.shared.shutting_down.store(true, Ordering::SeqCst);
         self.shared.shutdown.notify_one();
-        self.shared.kick.notify_one();
+        self.shared.kick_sender();
     }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        if self.sealer.is_some() {
-            self.signal_shutdown();
+        // Before the abort: a task mid-poll must see a drop, not a shutdown.
+        self.shared.dropped.store(true, Ordering::SeqCst);
+        self.shared.collector().stop();
+        for task in [self.sealer.take(), self.sender.take()].into_iter().flatten() {
+            task.abort();
+        }
+        self.shared.clock.sealer_done();
+        self.shared.clock.sender_done();
+    }
+}
+
+/// `mqt_sk_<body>_<mac>`, each part lowercase unpadded base32 (RFC 4648
+/// Section 6) of exactly its bytes, the body led by the key format's version.
+fn valid_key(key: &str) -> bool {
+    let Some((body, mac)) = key.strip_prefix(KEY_PREFIX).and_then(|k| k.split_once('_')) else {
+        return false;
+    };
+    base32(body, KEY_BODY_BYTES).is_some_and(|b| b[0] == KEY_VERSION)
+        && base32(mac, KEY_MAC_BYTES).is_some()
+}
+
+/// Exactly `bytes` bytes, with the last character's unused bits zero, so a
+/// value has one spelling.
+fn base32(s: &str, bytes: usize) -> Option<Vec<u8>> {
+    if s.len() != (bytes * 8).div_ceil(5) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'a'..=b'z' => c - b'a',
+            b'2'..=b'7' => c - b'2' + 26,
+            _ => return None,
+        };
+        acc = (acc << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
         }
     }
+    (acc == 0).then_some(out)
 }
 
 fn stats(shared: &Shared) -> Stats {
@@ -846,6 +897,35 @@ mod tests {
         }
     }
 
+    /// A well-formed source key; its MAC is made up.
+    const KEY: &str =
+        "mqt_sk_aeaaaaaaabww64lumfyc23lpnzuxi33sfv2hizltoqwwwzlzfvzwky3smv2cc_orsxg5bnnvqwgljq";
+
+    #[test]
+    fn a_key_must_be_well_formed() {
+        assert!(valid_key(KEY));
+        let (body, mac) = KEY["mqt_sk_".len()..].split_once('_').unwrap();
+        let bad = [
+            "mqt_sk_".to_string(),
+            "mqt_sk__".to_string(),
+            format!("mqt_sk_{body}"),
+            format!("mqt_sk_{body}_"),
+            format!("mqt_sk_{body}_{mac}a"),
+            format!("mqt_sk_{body}a_{mac}"),
+            format!("mqt_sk_{}_{mac}", &body[1..]),
+            format!("mqt_sk_{}_{mac}", body.to_uppercase()),
+            format!("mqt_sk_{body}-{mac}"),
+            // A set unused low bit in the body's last character.
+            format!("mqt_sk_{}d_{mac}", &body[..body.len() - 1]),
+            // Format version 2.
+            format!("mqt_sk_ai{}_{mac}", &body[2..]),
+            format!("mqt_sk_{body}_{}1", &mac[1..]),
+        ];
+        for k in bad {
+            assert!(!valid_key(&k), "{k}");
+        }
+    }
+
     #[tokio::test]
     async fn the_configuration_is_checked_before_anything_starts() {
         let start = |k: &str| Monitor::builder("enc", k).start().map(|_| ());
@@ -853,22 +933,23 @@ mod tests {
         assert!(Error::BrowserKey.to_string().contains("@moqtap/monitor-browser"));
         assert!(matches!(start("sk_abc"), Err(Error::InvalidKey)));
         assert!(matches!(start("mqt_sk_a b"), Err(Error::InvalidKey)));
-        assert!(matches!(Monitor::builder("Enc", "mqt_sk_x").start(), Err(Error::InvalidSource)));
-        let e = Monitor::builder("enc", "mqt_sk_x").endpoint("http://example.com").start();
+        assert!(matches!(start("mqt_sk_"), Err(Error::InvalidKey)));
+        assert!(matches!(Monitor::builder("Enc", KEY).start(), Err(Error::InvalidSource)));
+        let e = Monitor::builder("enc", KEY).endpoint("http://example.com").start();
         assert!(matches!(e, Err(Error::InvalidEndpoint)));
         for bad in [Duration::from_secs(4), Duration::from_secs(61)] {
-            let e = Monitor::builder("enc", "mqt_sk_x").seal_interval(bad).start();
+            let e = Monitor::builder("enc", KEY).seal_interval(bad).start();
             assert!(matches!(e, Err(Error::InvalidSealInterval)), "{bad:?}");
         }
         for bad in [0, MAX_SAMPLE_TARGET + 1] {
-            let e = Monitor::builder("enc", "mqt_sk_x").sample_target(bad).start();
+            let e = Monitor::builder("enc", KEY).sample_target(bad).start();
             assert!(matches!(e, Err(Error::InvalidSampleTarget)), "{bad}");
         }
     }
 
     #[test]
     fn no_runtime_is_an_error() {
-        assert!(matches!(Monitor::builder("enc", "mqt_sk_x").start(), Err(Error::NoRuntime)));
+        assert!(matches!(Monitor::builder("enc", KEY).start(), Err(Error::NoRuntime)));
     }
 
     #[test]

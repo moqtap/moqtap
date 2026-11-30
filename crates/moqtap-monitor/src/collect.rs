@@ -9,20 +9,20 @@
 
 #![allow(
     clippy::mutable_key_type,
-    reason = "a track hashes and compares by its name bytes, not by its atomics"
+    reason = "a track hashes by its key and compares by its name bytes, not by its atomics"
 )]
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::hist::key_of;
-use crate::wire::track_list_gz_len;
+use crate::wire::bound;
 use crate::wire::{
     leb_len, zigzag_len, EventKind, MarkKind, Track, DT_QUANTUM_US, MAX_BODY_CONNS,
     MAX_BODY_TRACKS, MAX_CONN_ORDINAL, MAX_FULL_NAME_BYTES, MAX_NAMESPACE_FIELDS, MAX_SAFE_INTEGER,
-    MAX_VARINT_ID, SEAL_BYTES,
+    MAX_VARINT_ID,
 };
 
 /// Relay connections open at once.
@@ -33,10 +33,6 @@ pub(crate) const MAX_TRACKS_PER_CONNECTION: usize = 1024;
 pub(crate) const MAX_FLOWS: usize = 4096;
 /// Events and marks one interval holds; past it they are dropped and counted.
 const MAX_FACTS: usize = 10_000;
-/// Room kept under the byte seal for what the estimate does not see.
-const SEAL_SLACK: usize = 2048;
-/// A track's `span` in a body.
-const SPAN_BYTES: usize = 34;
 
 pub(crate) type TrackRef = Arc<Track>;
 
@@ -64,6 +60,8 @@ pub(crate) struct Run {
     pub gs: bool,
     pub fo: bool,
     pub eog: bool,
+    /// Some id is not one past the one before, so every id is written.
+    pub xid: bool,
 }
 
 /// A point after which a flow's next run continues nothing.
@@ -102,9 +100,34 @@ pub(crate) struct ConnInfo {
 /// A track's distinct groups in one interval.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrackGroups {
-    pub groups: HashSet<u64>,
+    pub groups: BTreeSet<u64>,
     /// First and last handoff.
     pub span: Option<(i64, i64)>,
+    /// The LEB bytes `xg` would take if every group were excluded.
+    xg_leb: usize,
+}
+
+impl TrackGroups {
+    /// The LEB bytes `g` adds to `xg_leb`: only the gaps beside it change.
+    fn xg_added(&self, g: u64) -> usize {
+        if self.groups.contains(&g) {
+            return 0;
+        }
+        let gap = |a: u64, b: u64| leb_len(b - a - 1);
+        let below = self.groups.range(..g).next_back().copied();
+        let above = self.groups.range(g..).next().copied();
+        match (below, above) {
+            (None, None) => leb_len(g),
+            (None, Some(s)) => leb_len(g) + gap(g, s) - leb_len(s),
+            (Some(p), None) => gap(p, g),
+            (Some(p), Some(s)) => gap(p, g) + gap(g, s) - gap(p, s),
+        }
+    }
+
+    fn add(&mut self, g: u64) {
+        self.xg_leb += self.xg_added(g);
+        self.groups.insert(g);
+    }
 }
 
 /// Gaps by bucket key: before a `starts_group` object, and before the others.
@@ -120,7 +143,6 @@ pub(crate) struct Interval {
     pub from_us: i64,
     pub through_us: i64,
     pub epoch: u64,
-    pub seal_ms: u64,
     pub is_final: bool,
     pub runs: Vec<Run>,
     pub clears: Vec<(u64, Clear)>,
@@ -137,7 +159,7 @@ pub(crate) struct Interval {
 }
 
 /// The interval being collected.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Open {
     from_us: i64,
     epoch: u64,
@@ -154,18 +176,20 @@ struct Open {
     tracks: Vec<TrackRef>,
     listed: HashSet<TrackRef>,
     dropped_records: u64,
-    /// The body's gzipped size, estimated: the tracks listed at the start
-    /// as measured, everything added since at its uncompressed size.
+    /// The group of each track's latest run, and the latest run's first
+    /// time: what the next run's are written against.
+    last_g: HashMap<TrackRef, u64>,
+    last_t0: i64,
+    /// The most bytes the body's frames take before compression.
     bytes: usize,
     /// The track list's part of `bytes`.
     list_bytes: usize,
-    /// The tracks `list_bytes` counts with their names.
-    named: Vec<TrackRef>,
+    sampled: bool,
 }
 
 impl Open {
-    fn new(from_us: i64, epoch: u64, active: Vec<TrackRef>, list_gz: usize) -> Self {
-        let named = active.iter().filter(|t| t.names_needed()).cloned().collect();
+    /// `fixed`: what every body holds, [`bound::fixed`].
+    fn new(from_us: i64, epoch: u64, active: Vec<TrackRef>, sampled: bool, fixed: usize) -> Self {
         let mut o = Open {
             from_us,
             epoch,
@@ -182,42 +206,33 @@ impl Open {
             tracks: Vec::new(),
             listed: HashSet::new(),
             dropped_records: 0,
-            bytes: 600 + list_gz,
-            list_bytes: list_gz,
-            named,
+            last_g: HashMap::new(),
+            last_t0: from_us,
+            bytes: fixed,
+            list_bytes: 0,
+            sampled,
         };
         for t in active {
-            if o.listed.insert(Arc::clone(&t)) {
-                o.tracks.push(t);
-            }
+            o.list(&t);
         }
         o
     }
 
     fn list(&mut self, t: &TrackRef) {
         if self.listed.insert(Arc::clone(t)) {
-            let mut cost = 40;
-            if t.names_needed() {
-                let names: usize = t.ns.iter().map(|f| f.len() * 4 / 3 + 6).sum();
-                cost += 16 + names + t.name.len() * 4 / 3;
-                self.named.push(Arc::clone(t));
-            }
+            let cost = bound::track(t, self.sampled);
             self.bytes += cost;
             self.list_bytes += cost;
             self.tracks.push(Arc::clone(t));
         }
     }
 
-    /// Measure the track list again once a body carrying names the estimate
-    /// counts has been accepted: the body will list those tracks by key.
-    fn remeasure_names(&mut self) {
-        if self.named.iter().all(|t| t.names_needed()) {
-            return;
-        }
-        let gz = track_list_gz_len(&self.tracks);
-        self.bytes = self.bytes - self.list_bytes + gz;
-        self.list_bytes = gz;
-        self.named.retain(|t| t.names_needed());
+    /// Price the track list again: a track whose names ingest has since
+    /// accepted in a body is listed by its key alone.
+    fn reprice_tracks(&mut self) {
+        let list = self.tracks.iter().map(|t| bound::track(t, self.sampled)).sum::<usize>();
+        self.bytes = self.bytes - self.list_bytes + list;
+        self.list_bytes = list;
     }
 
     fn has_facts(&self) -> bool {
@@ -241,14 +256,13 @@ impl Open {
         }
     }
 
-    fn seal(mut self, through_us: i64, seal_ms: u64, is_final: bool) -> Interval {
+    fn seal(mut self, through_us: i64, is_final: bool) -> Interval {
         self.end_runs(|_| false);
         self.runs.sort_by_key(|r| r.order);
         Interval {
             from_us: self.from_us,
             through_us: through_us.max(self.from_us),
             epoch: self.epoch,
-            seal_ms,
             is_final,
             runs: self.runs,
             clears: self.clears,
@@ -315,8 +329,6 @@ pub(crate) struct Collector {
     /// Sealed intervals waiting for the sealer.
     pub cuts: VecDeque<Interval>,
     pub epoch: u64,
-    /// The seal interval in force, ms.
-    pub seal_ms: u64,
     pub rejected: u64,
     pub stopped: bool,
     /// A clock break was seen: a clock exchange is due.
@@ -324,23 +336,27 @@ pub(crate) struct Collector {
     breaks: crate::clock::BreakCheck,
     /// Mono µs of the latest call.
     last_mono: i64,
-    /// The last measured track list, whether each entry was measured with
-    /// its names, and its gzipped size.
-    list_gz: (Vec<TrackRef>, Vec<bool>, usize),
+    /// A sampling target is set: bodies may carry `smp` and `xg`.
+    sampled: bool,
+    /// The most frame bytes a body may hold.
+    budget: usize,
+    /// What every body holds, [`bound::fixed`].
+    fixed: usize,
 }
 
 impl Collector {
-    pub(crate) fn new(seal_ms: u64) -> Self {
+    pub(crate) fn new(sampled: bool) -> Self {
         Collector {
             conns: BTreeMap::new(),
             next_conn: 0,
             names: HashMap::new(),
             active: HashMap::new(),
-            cur: Open::new(0, 0, Vec::new(), 0),
-            list_gz: (Vec::new(), Vec::new(), 0),
+            cur: Open::new(0, 0, Vec::new(), sampled, bound::fixed(sampled)),
+            fixed: bound::fixed(sampled),
+            sampled,
+            budget: bound::frames_budget(),
             cuts: VecDeque::new(),
             epoch: 0,
-            seal_ms,
             rejected: 0,
             stopped: false,
             probe_due: false,
@@ -385,19 +401,28 @@ impl Collector {
     }
 
     fn cut_due_or_final(&mut self, through_us: i64, is_final: bool) -> bool {
-        let active: Vec<TrackRef> = self.active_tracks();
-        let named: Vec<bool> = active.iter().map(|t| t.names_needed()).collect();
-        let same = named == self.list_gz.1
-            && active.iter().zip(&self.list_gz.0).all(|(a, b)| Arc::ptr_eq(a, b));
-        if !same {
-            let gz = track_list_gz_len(&active);
-            self.list_gz = (active.clone(), named, gz);
+        if self.stopped {
+            return false;
         }
-        let next = Open::new(through_us.max(self.cur.from_us), self.epoch, active, self.list_gz.2);
+        let active: Vec<TrackRef> = self.active_tracks();
+        let from = through_us.max(self.cur.from_us);
+        let next = Open::new(from, self.epoch, active, self.sampled, self.fixed);
         let done = std::mem::replace(&mut self.cur, next);
-        self.cuts.push_back(done.seal(through_us, self.seal_ms, is_final));
+        self.cuts.push_back(done.seal(through_us, is_final));
         self.prune();
         true
+    }
+
+    /// Take no more reports, and drop what is not packed. Returns the bodies
+    /// lost so: intervals cut but not packed, and the open one when the
+    /// final seal has not cut it and it holds anything.
+    pub(crate) fn stop(&mut self) -> u64 {
+        let open = !self.stopped && (self.cur.has_facts() || !self.cur.tracks.is_empty());
+        let lost = self.cuts.len() as u64 + u64::from(open);
+        self.stopped = true;
+        self.cuts.clear();
+        self.cur = Open::new(self.cur.from_us, self.epoch, Vec::new(), self.sampled, self.fixed);
+        lost
     }
 
     fn active_tracks(&self) -> Vec<TrackRef> {
@@ -427,6 +452,11 @@ impl Collector {
         self.cur.from_us
     }
 
+    /// Mono µs no seal still to pack precedes.
+    pub(crate) fn unpacked_from_us(&self) -> i64 {
+        self.cuts.front().map_or(self.cur.from_us, |iv| iv.through_us)
+    }
+
     pub(crate) fn open(&mut self, origin: String, mono_us: i64) -> Option<(u64, Wake)> {
         if self.stopped || self.conns.len() >= MAX_CONNECTIONS || self.next_conn > MAX_CONN_ORDINAL
         {
@@ -436,7 +466,8 @@ impl Collector {
         self.next_conn += 1;
         let info = ConnInfo { origin, draft: None };
         self.conns.insert(c, Conn { info, active: HashSet::new(), pairs: HashMap::new() });
-        let wake = self.room(c, None, 90);
+        let cost = bound::pev(c, false, EventKind::ConnOpen, None, mono_us);
+        let wake = self.room(c, None, |_| cost);
         self.push_event(Event {
             c,
             track: None,
@@ -507,28 +538,49 @@ impl Collector {
         Some(t)
     }
 
-    /// Make room in the interval for a fact on `c` and `track` costing
-    /// `bytes`, sealing it first when the fact would not fit one body.
-    fn room(&mut self, c: u64, track: Option<&TrackRef>, bytes: usize) -> Wake {
+    /// Make room in the interval for a fact on `c` and `track` that adds
+    /// `cost` bytes to the open interval, with the connection and track
+    /// entries it adds, sealing it first when the fact would not fit one
+    /// body.
+    fn room(&mut self, c: u64, track: Option<&TrackRef>, cost: impl Fn(&Open) -> usize) -> Wake {
         let new_conn = !self.cur.conns.contains_key(&c);
         let new_track = track.is_some_and(|t| !self.cur.listed.contains(t));
-        if self.cur.has_facts() && self.cur.bytes + bytes + SEAL_SLACK > SEAL_BYTES {
-            self.cur.remeasure_names();
+        let mut fact = cost(&self.cur);
+        let over = |s: &Self, fact: usize| {
+            let conn = match s.conns.get(&c) {
+                Some(x) if new_conn => bound::conn(&x.info.origin),
+                _ => 0,
+            };
+            let list = match track {
+                Some(t) if new_track => bound::track(t, s.sampled),
+                _ => 0,
+            };
+            s.cur.has_facts() && s.cur.bytes + conn + list + fact > s.budget
+        };
+        let mut full = over(self, fact);
+        if full {
+            self.cur.reprice_tracks();
+            full = over(self, fact);
         }
-        let full = (new_conn && self.cur.conns.len() >= MAX_BODY_CONNS)
-            || (new_track && self.cur.tracks.len() >= MAX_BODY_TRACKS)
-            || (self.cur.has_facts() && self.cur.bytes + bytes + SEAL_SLACK > SEAL_BYTES);
-        let wake = if full && self.cut(self.last_mono, false) { Wake::Seal } else { Wake::No };
-        if let Some(info) = self.conns.get(&c).map(|x| x.info.clone()) {
-            if !self.cur.conns.contains_key(&c) {
-                self.cur.bytes += 60 + info.origin.len();
+        let full = full
+            || (new_conn && self.cur.conns.len() >= MAX_BODY_CONNS)
+            || (new_track && self.cur.tracks.len() >= MAX_BODY_TRACKS);
+        let wake = if full && self.cut(self.last_mono, false) {
+            fact = cost(&self.cur);
+            Wake::Seal
+        } else {
+            Wake::No
+        };
+        if !self.cur.conns.contains_key(&c) {
+            if let Some(info) = self.conns.get(&c).map(|x| x.info.clone()) {
+                self.cur.bytes += bound::conn(&info.origin);
                 self.cur.conns.insert(c, info);
             }
         }
         if let Some(t) = track {
             self.cur.list(t);
         }
-        self.cur.bytes += bytes;
+        self.cur.bytes += fact;
         wake
     }
 
@@ -565,13 +617,23 @@ impl Collector {
             }
         }
         let flow = Flow { c, track: Arc::clone(&track), g: h.g, sub: h.sub };
-        let cost = self.run_cost(&flow, &h, at_us, end_us);
-        let mut wake = self.room(c, Some(&track), cost);
-        if self.cur.open.len() >= MAX_FLOWS && !self.cur.open.contains_key(&flow) {
-            if self.cut(self.last_mono, false) {
-                wake = Wake::Seal;
-            }
-            self.room(c, Some(&track), cost);
+        let (pace, fell) = match self.conns[&c].pairs.get(&track) {
+            Some(p) => (
+                p.last_at.map(|last| key_of(at_us.saturating_sub(last))),
+                p.last_group.is_some_and(|last| h.g < last),
+            ),
+            None => (None, false),
+        };
+        let fact = ObjectFact { flow: &flow, h: &h, at_us, end_us, pace, fell };
+        let mut wake = Wake::No;
+        if self.cur.open.len() >= MAX_FLOWS
+            && !self.cur.open.contains_key(&flow)
+            && self.cut(self.last_mono, false)
+        {
+            wake = Wake::Seal;
+        }
+        if self.room(c, Some(&track), |o| object_cost(o, &fact)) == Wake::Seal {
+            wake = Wake::Seal;
         }
 
         let conn = self.conns.get_mut(&c).expect("checked above");
@@ -579,52 +641,26 @@ impl Collector {
             *self.active.entry(Arc::clone(&track)).or_default() += 1;
         }
         let pair = conn.pairs.entry(Arc::clone(&track)).or_default();
-        let gap = pair.last_at.map(|last| at_us.saturating_sub(last));
         pair.last_at = Some(at_us);
-        let fell = pair.last_group.is_some_and(|last| h.g < last);
         pair.last_group = Some(h.g);
 
         let cur = &mut self.cur;
-        if let Some(gap) = gap {
-            let pace = cur.pace.entry((c, Arc::clone(&track))).or_default();
-            let hist = if h.starts_group { &mut pace.first } else { &mut pace.later };
-            let n = hist.entry(key_of(gap)).or_insert(0);
-            if *n == 0 {
-                cur.bytes += 4;
-            }
-            *n += 1;
+        if let Some(key) = pace {
+            let p = cur.pace.entry((c, Arc::clone(&track))).or_default();
+            let hist = if h.starts_group { &mut p.first } else { &mut p.later };
+            *hist.entry(key).or_insert(0) += 1;
         }
         if fell {
-            let n = cur.gdec.entry((c, Arc::clone(&track))).or_insert(0);
-            if *n == 0 {
-                cur.bytes += 12;
-            }
-            *n += 1;
-        }
-        if !cur.groups.contains_key(&track) {
-            cur.bytes += SPAN_BYTES;
+            *cur.gdec.entry((c, Arc::clone(&track))).or_insert(0) += 1;
         }
         let groups = cur.groups.entry(Arc::clone(&track)).or_default();
-        if groups.groups.insert(h.g) {
-            cur.bytes += 2;
-        }
+        groups.add(h.g);
         groups.span = Some(match groups.span {
             None => (at_us, at_us),
             Some((lo, hi)) => (lo.min(at_us), hi.max(at_us)),
         });
 
-        let breaks = match cur.open.get(&flow) {
-            None => false,
-            Some(run) => {
-                let last = *run.ids.last().expect("a run has an object");
-                let q = (end_us - run.times[0]).div_euclid(DT_QUANTUM_US);
-                h.o <= last
-                    || h.starts_group
-                    || h.opens_subgroup
-                    || i32::try_from(q).is_err()
-                    || run.b + h.size > MAX_SAFE_INTEGER
-            }
-        };
+        let breaks = cur.open.get(&flow).is_some_and(|run| !continues(run, &h, end_us));
         if breaks {
             if let Some(run) = cur.open.remove(&flow) {
                 cur.runs.push(run);
@@ -632,6 +668,7 @@ impl Collector {
         }
         match cur.open.get_mut(&flow) {
             Some(run) => {
+                run.xid |= run.ids.last().and_then(|l| l.checked_add(1)) != Some(h.o);
                 run.ids.push(h.o);
                 run.times.push(at_us);
                 run.ends.push(end_us);
@@ -640,6 +677,8 @@ impl Collector {
             }
             None => {
                 let order = cur.next_order();
+                cur.last_g.insert(Arc::clone(&track), h.g);
+                cur.last_t0 = at_us;
                 cur.open.insert(
                     flow.clone(),
                     Run {
@@ -653,6 +692,7 @@ impl Collector {
                         gs: h.starts_group,
                         fo: h.opens_subgroup,
                         eog: false,
+                        xid: false,
                     },
                 );
             }
@@ -664,31 +704,6 @@ impl Collector {
             }
         }
         Ok(wake)
-    }
-
-    /// What one more object adds to the body, about.
-    fn run_cost(&self, flow: &Flow, h: &Handoff, at_us: i64, end_us: i64) -> usize {
-        match self.cur.open.get(flow) {
-            Some(run) if h.o > *run.ids.last().unwrap_or(&0) => {
-                let t0 = run.times[0];
-                let q = (at_us - t0).div_euclid(DT_QUANTUM_US);
-                let prev = (run.times.last().unwrap_or(&at_us) - t0).div_euclid(DT_QUANTUM_US);
-                let gap = h.o - run.ids.last().unwrap_or(&0);
-                zigzag_len(q - prev)
-                    + zigzag_len((end_us - t0).div_euclid(DT_QUANTUM_US) - q)
-                    + leb_len(h.size)
-                    + if gap == 1 { 0 } else { leb_len(gap) + 1 }
-            }
-            _ => {
-                3 + leb_len(flow.c)
-                    + leb_len(h.g)
-                    + h.sub.map_or(0, leb_len)
-                    + leb_len(h.o)
-                    + 9
-                    + zigzag_len((end_us - at_us).div_euclid(DT_QUANTUM_US))
-                    + leb_len(h.size)
-            }
-        }
     }
 
     /// A status the producer sent, as a mark.
@@ -724,7 +739,9 @@ impl Collector {
         {
             return self.refuse(Refused::Input);
         }
-        let wake = self.room(c, Some(&track), 12 + leb_len(g) + leb_len(o));
+        let n_len = if kind.has_n() { leb_len(n) } else { 0 };
+        let cost = 1 + leb_len(c) + bound::TI + leb_len(g) + leb_len(o) + n_len + bound::DELTA;
+        let wake = self.room(c, Some(&track), |_| cost);
         if self.cur.marks.len() >= MAX_FACTS {
             self.cur.dropped_records += 1;
         } else {
@@ -763,7 +780,8 @@ impl Collector {
                 return self.refuse(Refused::Input);
             }
         }
-        let wake = self.room(c, track.as_ref(), 90);
+        let cost = bound::pev(c, track.is_some(), e, code, at_us);
+        let wake = self.room(c, track.as_ref(), |_| cost);
         if let Some(t) = &track {
             if matches!(e, EventKind::PublishDone | EventKind::StreamReset) {
                 self.clear(Clear::Track(c, Arc::clone(t)));
@@ -812,7 +830,8 @@ impl Collector {
             return Ok(Wake::No);
         }
         let valid = code.is_none_or(|v| v <= MAX_SAFE_INTEGER);
-        let wake = self.room(c, None, 90);
+        let cost = bound::pev(c, false, EventKind::ConnClose, code.filter(|_| valid), at_us);
+        let wake = self.room(c, None, |_| cost);
         self.clear(Clear::Conn(c));
         let tracks: Vec<TrackRef> = self.conns[&c].active.iter().cloned().collect();
         for t in &tracks {
@@ -827,6 +846,105 @@ impl Collector {
             self.refuse(Refused::Input)
         }
     }
+}
+
+/// One object as [`object_cost`] prices it.
+struct ObjectFact<'a> {
+    flow: &'a Flow,
+    h: &'a Handoff,
+    at_us: i64,
+    end_us: i64,
+    /// Its pace bucket, after an earlier handoff of the track on the connection.
+    pace: Option<u32>,
+    /// Its group is below the previous handoff's.
+    fell: bool,
+}
+
+/// Whether the object continues its flow's open run rather than starting one.
+fn continues(run: &Run, h: &Handoff, end_us: i64) -> bool {
+    let last = *run.ids.last().expect("a run has an object");
+    let q = (end_us - run.times[0]).div_euclid(DT_QUANTUM_US);
+    !(h.o <= last
+        || h.starts_group
+        || h.opens_subgroup
+        || i32::try_from(q).is_err()
+        || run.b + h.size > MAX_SAFE_INTEGER)
+}
+
+/// The most bytes the object adds to `o`'s body: its run columns, or a new
+/// run, and the pace, `gdec`, `span` and `xg` entries it starts.
+fn object_cost(o: &Open, f: &ObjectFact) -> usize {
+    let h = f.h;
+    let q = |t: i64, t0: i64| (t - t0).div_euclid(DT_QUANTUM_US);
+    let run = match o.open.get(f.flow).filter(|r| continues(r, h, f.end_us)) {
+        Some(r) => {
+            let t0 = r.times[0];
+            let last = *r.ids.last().expect("a run has an object");
+            let prev = *r.times.last().expect("a run has an object");
+            let gap = h.o - last;
+            let pair = match h.sub {
+                Some(_) => leb_len(gap - 1),
+                None => zigzag_len(gap as i64),
+            };
+            // The first gap writes every id: one byte for each pair before it.
+            let ids = if r.xid {
+                pair
+            } else if gap == 1 {
+                0
+            } else {
+                pair + r.ids.len() - 1
+            };
+            let n = r.ids.len() as u64;
+            ids + leb_len(n + 1) - leb_len(n)
+                + zigzag_len(q(f.at_us, t0) - q(prev, t0))
+                + zigzag_len(q(f.end_us, t0) - q(f.at_us, t0))
+                + leb_len(h.size)
+        }
+        None => {
+            // A body writes its runs in creation order, each group against
+            // its track's previous run, or 0, and each first time against
+            // the previous run's, or the base. Where sampling leaves a run
+            // out, the next delta is the sum of two priced ones and encodes no
+            // longer than they do.
+            let prev_g = o.last_g.get(&f.flow.track).copied().unwrap_or(0);
+            1 + leb_len(f.flow.c)
+                + bound::TI
+                + zigzag_len(h.g.wrapping_sub(prev_g) as i64)
+                + h.sub.map_or(1, |s| 1 + leb_len(s))
+                + leb_len(h.o)
+                + 1
+                + zigzag_len(f.at_us.wrapping_sub(o.last_t0))
+                + zigzag_len(q(f.end_us, f.at_us))
+                + leb_len(h.size)
+        }
+    };
+    let key = (f.flow.c, Arc::clone(&f.flow.track));
+    let pace = match (f.pace, o.pace.get(&key)) {
+        (None, _) => 0,
+        (Some(_), None) => leb_len(f.flow.c) + bound::TI + 2 * bound::COUNT + bound::PACE_KEY,
+        (Some(k), Some(p)) => {
+            let hist = if h.starts_group { &p.first } else { &p.later };
+            if hist.contains_key(&k) {
+                0
+            } else {
+                bound::PACE_KEY
+            }
+        }
+    };
+    let gdec = if f.fell && !o.gdec.contains_key(&key) { bound::GDEC_ROW } else { 0 };
+    let groups = o.groups.get(&f.flow.track);
+    let span = if groups.is_none() { bound::SPAN } else { 0 };
+    // Sampling excludes a subset of the groups, whose `xg` is no longer than
+    // with every group excluded.
+    let xg = match groups {
+        _ if !o.sampled => 0,
+        None => bound::xg(leb_len(h.g)),
+        Some(g) => {
+            let leb = g.xg_leb;
+            bound::xg(leb + g.xg_added(h.g)) - bound::xg(leb)
+        }
+    };
+    run + pace + gdec + span + xg
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use crate::clock::exchange;
 use crate::collect::Collector;
 use crate::egress::HttpClient;
 use crate::pack::{Head, Packer, Sealed};
-use crate::time::Clock;
+use crate::time::{Clock, RequestEnd};
 use crate::wire::{body, frames, AppOffset, Clk, ClockSample};
 use crate::{State, Timing};
 
@@ -97,8 +97,9 @@ pub(crate) struct Outbox {
     pub state: State,
     /// The latest exchange of each recent clock epoch.
     pub samples: BTreeMap<u64, ClockSample>,
-    /// Ingest's seal interval, ms, and when it lapses.
-    pub directive: Option<(u64, Instant)>,
+    /// Ingest's recent seal directives, oldest first: the interval, ms,
+    /// when it was received, and when it lapses.
+    pub directives: VecDeque<(u64, Instant, Instant)>,
     /// The timing ingest last stated.
     pub timing: Option<Timing>,
 }
@@ -114,7 +115,7 @@ impl Default for Outbox {
             dropped: 0,
             state: State::Running,
             samples: BTreeMap::new(),
-            directive: None,
+            directives: VecDeque::new(),
             timing: None,
         }
     }
@@ -131,6 +132,14 @@ impl Outbox {
             if let Some(gone) = self.queue.remove(i) {
                 self.give_up(gone);
             }
+        }
+    }
+
+    /// Give up every body still kept, the one in flight included.
+    pub(crate) fn give_up_all(&mut self) {
+        self.in_flight = None;
+        while let Some(gone) = self.queue.pop_front() {
+            self.give_up(gone);
         }
     }
 
@@ -160,6 +169,8 @@ pub(crate) struct Shared {
     pub kick: Notify,
     pub directive_changed: Notify,
     pub shutting_down: AtomicBool,
+    /// The monitor was dropped: nothing more is packed or sent.
+    pub dropped: AtomicBool,
     pub sealer_done: AtomicBool,
     pub shutdown: Notify,
 }
@@ -198,16 +209,42 @@ impl Shared {
         self.seal_now.notify_one();
     }
 
-    /// The seal interval in force: the configured one, shortened while an
-    /// ingest directive holds.
+    /// Wake the sender: a body is ready, or the sealer has finished.
+    pub(crate) fn wake_sender(&self) {
+        self.clock.sender_told();
+        self.send_now.notify_one();
+    }
+
+    /// Wake the sender from a wait: a clock exchange is due, or shutdown.
+    pub(crate) fn kick_sender(&self) {
+        self.clock.sender_kicked();
+        self.kick.notify_one();
+    }
+
+    /// The seal interval in force now.
     fn interval(&self) -> Duration {
-        let own = self.cfg.interval;
-        match self.outbox().directive {
-            Some((ms, until)) if self.clock.now() < until => {
-                own.min(Duration::from_millis(ms).max(MIN_DIRECTED_SEAL))
-            }
-            _ => own,
+        self.interval_at(self.clock.now())
+    }
+
+    /// The seal interval in force at `at`: the configured one, shortened
+    /// while the latest directive received by then holds.
+    fn interval_at(&self, at: Instant) -> Duration {
+        directed(self.cfg.interval, &self.outbox().directives, at)
+    }
+}
+
+/// `own`, shortened by the latest of `directives` received by `at` while it
+/// holds there.
+fn directed(
+    own: Duration,
+    directives: &VecDeque<(u64, Instant, Instant)>,
+    at: Instant,
+) -> Duration {
+    match directives.iter().rev().find(|(_, from, _)| *from <= at) {
+        Some(&(ms, _, until)) if at < until => {
+            own.min(Duration::from_millis(ms).max(MIN_DIRECTED_SEAL))
         }
+        _ => own,
     }
 }
 
@@ -229,11 +266,7 @@ pub(crate) async fn sealer(shared: Arc<Shared>) {
     let mut promised: Option<Instant> = None;
     loop {
         let interval = shared.interval();
-        let from = {
-            let mut c = shared.collector();
-            c.seal_ms = interval.as_millis() as u64;
-            c.open_from_us()
-        };
+        let from = shared.collector().open_from_us();
         let opened = shared.start + Duration::from_micros(from.max(0) as u64);
         let due = opened.max(timer_from) + interval;
         let deadline = promised.map_or(due, |p| due.min(p));
@@ -254,6 +287,9 @@ pub(crate) async fn sealer(shared: Arc<Shared>) {
             _ = shared.shutdown.notified() => true,
         };
         seen = shared.clock.seal_requests();
+        if shared.dropped.load(Ordering::SeqCst) {
+            return;
+        }
         let is_final = is_final || shared.shutting_down.load(Ordering::SeqCst);
         if is_final {
             let (mono, wall) = shared.mono_and_wall_us();
@@ -271,7 +307,7 @@ pub(crate) async fn sealer(shared: Arc<Shared>) {
     }
     shared.sealer_done.store(true, Ordering::SeqCst);
     shared.clock.sealer_done();
-    shared.send_now.notify_one();
+    shared.wake_sender();
 }
 
 /// Pack every interval the collector has sealed. Returns when the last
@@ -279,14 +315,20 @@ pub(crate) async fn sealer(shared: Arc<Shared>) {
 fn drain(shared: &Shared, packer: &mut Packer) -> Option<Instant> {
     let mut promised = None;
     loop {
+        // The interval in force at the seal is read with the cut taken, so
+        // pruning directives never sees it as packed before it is.
         let (iv, probe) = {
             let mut c = shared.collector();
-            (c.cuts.pop_front(), c.probe_due)
+            let iv = c.cuts.pop_front().map(|iv| {
+                let sealed_at = shared.start + Duration::from_micros(iv.through_us.max(0) as u64);
+                (shared.interval_at(sealed_at).as_millis() as u64, iv)
+            });
+            (iv, c.probe_due)
         };
         if probe {
-            shared.kick.notify_one();
+            shared.kick_sender();
         }
-        let Some(iv) = iv else { return promised };
+        let Some((seal_ms, iv)) = iv else { return promised };
         let own = shared.cfg.timing;
         let timing = shared.outbox().timing.map_or(own, |t| t.min(own));
         let app = shared.cfg.app_clock.as_ref().and_then(|f| {
@@ -294,10 +336,15 @@ fn drain(shared: &Shared, packer: &mut Packer) -> Option<Instant> {
             let at_us = shared.mono_us();
             Some(AppOffset { o_us: utc_us.checked_sub(at_us)?, e_us, at_us })
         });
-        let next_ms = shared.interval().as_millis() as u64;
-        let sealed = packer.pack_due(iv, app, timing, next_ms);
+        if shared.dropped.load(Ordering::SeqCst) {
+            return promised;
+        }
+        let sealed = packer.pack_due(iv, app, timing, seal_ms);
         promised = sealed.next_us.map(|us| shared.start + Duration::from_micros(us.max(0) as u64));
         let mut o = shared.outbox();
+        if shared.dropped.load(Ordering::SeqCst) {
+            return promised;
+        }
         o.dropped = packer.dropped();
         o.bytes += sealed.raw_len;
         o.queue.push_back(Entry { sealed, frozen: None });
@@ -305,7 +352,7 @@ fn drain(shared: &Shared, packer: &mut Packer) -> Option<Instant> {
             o.enforce(shared.cfg.buffer_bytes);
         }
         drop(o);
-        shared.send_now.notify_one();
+        shared.wake_sender();
     }
 }
 
@@ -322,6 +369,8 @@ pub(crate) async fn sender(shared: Arc<Shared>, client: HttpClient) {
     let mut probed_epoch = None;
     probe(&shared, &client).await;
     loop {
+        // Read before the state it guards, so a wake after it shows as one.
+        let seen = shared.clock.sender_wakes();
         if std::mem::take(&mut shared.collector().probe_due) {
             probe(&shared, &client).await;
         }
@@ -330,6 +379,7 @@ pub(crate) async fn sender(shared: Arc<Shared>, client: HttpClient) {
             if shared.sealer_done.load(Ordering::SeqCst) {
                 break;
             }
+            shared.clock.sender_waits(seen);
             tokio::select! {
                 _ = shared.send_now.notified() => {}
                 _ = shared.kick.notified() => {}
@@ -343,7 +393,13 @@ pub(crate) async fn sender(shared: Arc<Shared>, client: HttpClient) {
             probe(&shared, &client).await;
         }
         let Some(bytes) = freeze(&shared, seq) else { continue };
-        shared.outbox().in_flight = Some(seq);
+        {
+            let mut o = shared.outbox();
+            if shared.dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            o.in_flight = Some(seq);
+        }
         let outcome = post(&shared, &client, seq, bytes).await;
         let keep = shared.cfg.buffer_bytes > 0;
         let wait = {
@@ -393,12 +449,16 @@ pub(crate) async fn sender(shared: Arc<Shared>, client: HttpClient) {
             }
         };
         if let Some(wait) = wait {
+            let seen = shared.clock.sender_wakes();
+            let deadline = shared.clock.now() + wait;
+            shared.clock.sender_waits_until(deadline, seen);
             tokio::select! {
-                _ = shared.clock.sleep(wait) => {}
+                _ = shared.clock.sleep_until(deadline) => {}
                 _ = shared.kick.notified() => {}
             }
         }
     }
+    shared.clock.sender_done();
 }
 
 /// The head body's bytes: built at its first send, with the latest clock
@@ -482,11 +542,30 @@ async fn exchange_with(
     req: Request<Full<Bytes>>,
 ) -> Option<(StatusCode, hyper::HeaderMap, Bytes)> {
     let epoch = shared.collector().epoch;
-    let t1 = shared.mono_us();
-    let resp = match shared.clock.timeout(REQUEST_TIMEOUT, client.request(req)).await {
+    shared.clock.sender_busy();
+    let sent = shared.clock.now();
+    let t1 = shared.mono_of(sent);
+    let deadline = sent + REQUEST_TIMEOUT;
+    let request = client.request(req);
+    tokio::pin!(request);
+    let mut first = true;
+    let polled = std::future::poll_fn(|cx| {
+        let p = std::future::Future::poll(request.as_mut(), cx);
+        if std::mem::take(&mut first) {
+            shared.clock.sender_requests(deadline);
+        }
+        p
+    });
+    let resp = match shared.clock.until(deadline, polled).await {
         Some(Ok(resp)) => resp,
-        _ => return None,
+        failed => {
+            let unreached = matches!(&failed, Some(Err(e)) if e.is_connect());
+            let end = if unreached { RequestEnd::Unreached } else { RequestEnd::Reached };
+            shared.clock.sender_finished(end);
+            return None;
+        }
     };
+    shared.clock.sender_read_head();
     let (t4, wall) = shared.mono_and_wall_us();
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -512,11 +591,12 @@ async fn exchange_with(
     }
     let body = shared
         .clock
-        .timeout(REQUEST_TIMEOUT, Limited::new(resp.into_body(), MAX_RESPONSE_BYTES).collect())
+        .until(deadline, Limited::new(resp.into_body(), MAX_RESPONSE_BYTES).collect())
         .await
         .and_then(Result::ok)
         .map(|b| b.to_bytes())
         .unwrap_or_default();
+    shared.clock.sender_finished(RequestEnd::Reached);
     Some((status, headers, body))
 }
 
@@ -542,13 +622,29 @@ async fn post(shared: &Shared, client: &HttpClient, seq: u64, bytes: Arc<Vec<u8>
     if let Outcome::Accepted = outcome {
         take_timing(shared, &reply);
         if let Some((ms, ttl)) = directive(&reply) {
-            let until = shared.clock.now() + Duration::from_millis(ttl);
-            shared.outbox().directive = Some((ms, until));
+            let unpacked = shared.collector().unpacked_from_us();
+            let unpacked = shared.start + Duration::from_micros(unpacked.max(0) as u64);
+            let now = shared.clock.now();
+            let until = now + Duration::from_millis(ttl);
+            receive(&mut shared.outbox().directives, (ms, now, until), unpacked);
             shared.clock.seal_asked();
             shared.directive_changed.notify_one();
         }
     }
     outcome
+}
+
+/// Add a directive, and forget those no seal still to pack can read: every
+/// one before the latest received by `unpacked`.
+fn receive(
+    directives: &mut VecDeque<(u64, Instant, Instant)>,
+    d: (u64, Instant, Instant),
+    unpacked: Instant,
+) {
+    directives.push_back(d);
+    while directives.get(1).is_some_and(|d| d.1 <= unpacked) {
+        directives.pop_front();
+    }
 }
 
 /// `{seal_ms, ttl_ms}` from an accepted reply, both positive integers.
@@ -612,6 +708,42 @@ mod tests {
             assert!(backoff(unit, a) <= full, "{a}");
         }
         assert!(backoff(unit, 30) <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_directive_holds_from_its_receipt_until_it_lapses() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let own = Duration::from_secs(15);
+        // 5 s received at 10 s for 20 s; replaced at 20 s by 10 s for 20 s.
+        let d: VecDeque<_> = [(5_000, at(10), at(30)), (10_000, at(20), at(40))].into();
+        assert_eq!(directed(own, &d, at(9)), own, "not yet received");
+        assert_eq!(directed(own, &d, at(10)), Duration::from_secs(5));
+        assert_eq!(directed(own, &d, at(19)), Duration::from_secs(5), "before its replacement");
+        assert_eq!(directed(own, &d, at(20)), Duration::from_secs(10));
+        assert_eq!(directed(own, &d, at(40)), own, "lapsed");
+        assert_eq!(directed(own, &VecDeque::new(), at(20)), own);
+    }
+
+    #[test]
+    fn directives_stay_until_no_seal_still_to_pack_reads_them() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let own = Duration::from_secs(15);
+        let mut d = VecDeque::new();
+        // Received at 5 s; the oldest seal still to pack is at 10 s while
+        // five more arrive.
+        receive(&mut d, (5_000, at(5), at(100)), at(5));
+        for s in 11..16 {
+            receive(&mut d, (1_000 * s, at(s), at(100)), at(10));
+        }
+        assert_eq!(d.len(), 6);
+        assert_eq!(directed(own, &d, at(10)), Duration::from_secs(5));
+        assert_eq!(directed(own, &d, at(15)), Duration::from_secs(15));
+        // Once that seal is packed, only the latest by the next is kept.
+        receive(&mut d, (2_000, at(16), at(100)), at(14));
+        assert_eq!(d.iter().map(|x| x.0).collect::<Vec<_>>(), [14_000, 15_000, 2_000]);
+        assert_eq!(directed(own, &d, at(14)), Duration::from_secs(14));
     }
 
     #[test]

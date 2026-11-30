@@ -48,7 +48,7 @@ monitor.shutdown(Duration::from_secs(5)).await;
 `Monitor::builder` takes the source's slug and its secret key (`mqt_sk_…`),
 both from the portal. Keep the key on the server: it is sent only in the
 `Authorization` header and is never logged. A browser key (`mqt_pk_…`) is
-refused.
+refused at start, and so is a key not in the form the portal issues.
 
 The monitor runs on Tokio; `start()` spawns its tasks on the current runtime.
 
@@ -116,10 +116,11 @@ refused with `Rejected` and counted in `stats().rejected`.
 
 ## Delivery
 
-Every sealed upload is kept until ingest accepts it, up to 16 MiB of them
-(`MonitorBuilder::buffer_bytes`); past that the oldest is given up and
-counted in `stats().bodies_lost`. `buffer_bytes(0)` turns the buffer off: an
-upload that is not accepted at once is given up.
+Every sealed upload is kept in memory until ingest accepts it, up to 16 MiB
+of them (`MonitorBuilder::buffer_bytes`); past that the oldest is given up
+and counted in `stats().bodies_lost`. Nothing is written to disk.
+`buffer_bytes(0)` turns the buffer off: an upload that is not accepted at
+once is given up.
 
 - Network errors, timeouts, 408, 425, 429 and 5xx are retried with the same
   upload, backing off up to a minute; `Retry-After` is honoured up to a
@@ -134,8 +135,10 @@ A retried upload is byte-for-byte the one first sent, so ingest counts it
 once.
 
 **Call `shutdown` before the process exits.** It seals the last upload and
-sends everything kept, waiting at most the timeout you give it. Dropping the
-`Monitor` does not wait: whatever is unsent when the runtime stops is lost.
+sends everything kept, waiting at most the timeout you give it; what is still
+unsent then, sealed or not, is given up and counted in `stats().bodies_lost`.
+Dropping the `Monitor` stops it at once: it sends no final upload, whatever is
+unsent is lost, and its connections refuse reports as `Rejected::Closed`.
 
 ## Clock
 

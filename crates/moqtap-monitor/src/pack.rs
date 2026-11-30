@@ -5,7 +5,7 @@
 
 #![allow(
     clippy::mutable_key_type,
-    reason = "a track hashes and compares by its name bytes, not by its atomics"
+    reason = "a track hashes by its key and compares by its name bytes, not by its atomics"
 )]
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -145,26 +145,25 @@ impl Packer {
         self.pre_drop_records
     }
 
-    /// Pack `iv`, its runs at `timing`, its next seal due one `iv.seal_ms` on.
+    /// Pack `iv`, its runs at `timing`, at the default 15 s interval.
     #[cfg(test)]
     pub(crate) fn pack(&mut self, iv: Interval, app: Option<AppOffset>, timing: Timing) -> Sealed {
-        let next = iv.seal_ms;
-        self.pack_due(iv, app, timing, next)
+        self.pack_due(iv, app, timing, 15_000)
     }
 
-    /// Pack `iv`, its runs at `timing`, its next seal due `next_ms` after it.
+    /// Pack `iv`, its runs at `timing`, with `seal_ms` the interval in force
+    /// at its seal: the body states it, and its next seal due that long after.
     pub(crate) fn pack_due(
         &mut self,
         iv: Interval,
         app: Option<AppOffset>,
         timing: Timing,
-        next_ms: u64,
+        seal_ms: u64,
     ) -> Sealed {
         let Interval {
             from_us,
             through_us,
             epoch,
-            seal_ms,
             is_final,
             runs,
             mut clears,
@@ -252,7 +251,7 @@ impl Packer {
             }
             let total = self.totals.entry(f.c).or_default();
             total.0 += run.ids.len() as u64;
-            total.1 += run.b;
+            total.1 = total.1.saturating_add(run.b);
             run_ins.push(RunIn {
                 cont,
                 fo: run.fo,
@@ -346,7 +345,7 @@ impl Packer {
         };
         let next_us = (!is_final).then(|| {
             through_us
-                .saturating_add(i64::try_from(next_ms.saturating_mul(1000)).unwrap_or(i64::MAX))
+                .saturating_add(i64::try_from(seal_ms.saturating_mul(1000)).unwrap_or(i64::MAX))
         });
         let seal = Seal { seq, from_us, through_us, ms: seal_ms, next_us };
         let preamble = preamble_json(&self.head.instance_id, &em, &seal);

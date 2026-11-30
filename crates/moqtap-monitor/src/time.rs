@@ -59,22 +59,12 @@ impl Clock {
         }
     }
 
-    pub(crate) async fn sleep(&self, d: Duration) {
-        let deadline = self.now() + d;
-        self.sleep_until(deadline).await;
-    }
-
     /// `f`'s output, or `None` once `deadline` passes.
     pub(crate) async fn until<F: Future>(&self, deadline: Instant, f: F) -> Option<F::Output> {
         tokio::select! {
             v = f => Some(v),
             _ = self.sleep_until(deadline) => None,
         }
-    }
-
-    pub(crate) async fn timeout<F: Future>(&self, d: Duration, f: F) -> Option<F::Output> {
-        let deadline = self.now() + d;
-        self.until(deadline, f).await
     }
 
     /// The sealer was asked to wake.
@@ -114,6 +104,138 @@ impl Clock {
             m.inner.sealer.send_modify(|p| p.done = true);
         }
     }
+
+    /// The sender was told of a body, or that the sealer has finished.
+    pub(crate) fn sender_told(&self) {
+        if let Clock::Manual(m) = self {
+            m.inner.told.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The sender was woken from a wait: a clock exchange is due, or shutdown.
+    pub(crate) fn sender_kicked(&self) {
+        if let Clock::Manual(m) = self {
+            m.inner.kicks.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The sender's wakes so far.
+    pub(crate) fn sender_wakes(&self) -> Wakes {
+        match self {
+            Clock::System => Wakes::default(),
+            Clock::Manual(m) => Wakes {
+                told: m.inner.told.load(Ordering::SeqCst),
+                kicked: m.inner.kicks.load(Ordering::SeqCst),
+            },
+        }
+    }
+
+    pub(crate) fn sender_started(&self) {
+        self.sender(|s| s.attached = true);
+    }
+
+    pub(crate) fn sender_done(&self) {
+        self.sender(|s| s.done = true);
+    }
+
+    /// The sender waits to be told of a body or kicked, having taken in `seen`.
+    pub(crate) fn sender_waits(&self, seen: Wakes) {
+        self.sender(|s| s.wait = Wait::Work { seen });
+    }
+
+    /// The sender waits until `deadline` or a kick, having taken in `seen` kicks.
+    pub(crate) fn sender_waits_until(&self, deadline: Instant, seen: Wakes) {
+        if let Clock::Manual(m) = self {
+            let until_us = m.mono_of(deadline);
+            self.sender(|s| s.wait = Wait::Timer { until_us, kicked: seen.kicked });
+        }
+    }
+
+    /// The sender is running.
+    pub(crate) fn sender_busy(&self) {
+        self.sender(|s| s.wait = Wait::Busy);
+    }
+
+    /// The sender's request, which times out at `deadline`, has been polled
+    /// once: a connection it needs is being made.
+    pub(crate) fn sender_requests(&self, deadline: Instant) {
+        if let Clock::Manual(m) = self {
+            let until_us = m.mono_of(deadline);
+            self.sender(|s| {
+                s.requests += 1;
+                s.wait = Wait::Response { until_us };
+            });
+        }
+    }
+
+    /// The sender read its request's response head.
+    pub(crate) fn sender_read_head(&self) {
+        self.sender(|s| s.heads += 1);
+    }
+
+    /// The sender is done with its request.
+    pub(crate) fn sender_finished(&self, end: RequestEnd) {
+        self.sender(|s| {
+            match end {
+                RequestEnd::Reached => s.finished += 1,
+                RequestEnd::Unreached => s.requests -= 1,
+            }
+            s.wait = Wait::Busy;
+        });
+    }
+
+    fn sender(&self, f: impl FnOnce(&mut SenderPark)) {
+        if let Clock::Manual(m) = self {
+            m.inner.sender.send_modify(f);
+        }
+    }
+}
+
+/// How a request ended: it reached the endpoint (a response read, or given
+/// up after its connection was made), or no connection was made for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestEnd {
+    Reached,
+    Unreached,
+}
+
+/// The sender's wakes, counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Wakes {
+    told: u64,
+    kicked: u64,
+}
+
+/// What the sender waits on.
+#[derive(Clone, Copy, Debug, Default)]
+enum Wait {
+    #[default]
+    Busy,
+    Work {
+        seen: Wakes,
+    },
+    Timer {
+        until_us: i64,
+        kicked: u64,
+    },
+    Response {
+        until_us: i64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SenderPark {
+    attached: bool,
+    done: bool,
+    wait: Wait,
+    /// Requests started, less those no connection was made for.
+    requests: u64,
+    /// Of those, the ones done with.
+    finished: u64,
+    /// Connections being made.
+    connecting: u64,
+    /// Response heads read.
+    heads: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -141,6 +263,9 @@ struct Inner {
     now: watch::Sender<i64>,
     sealer: watch::Sender<Park>,
     asked: AtomicU64,
+    sender: watch::Sender<SenderPark>,
+    told: AtomicU64,
+    kicks: AtomicU64,
 }
 
 /// A manual monotonic and wall clock for a test harness. Not part of the
@@ -163,6 +288,9 @@ impl TestClock {
                 now: watch::channel(0).0,
                 sealer: watch::channel(Park::default()).0,
                 asked: AtomicU64::new(0),
+                sender: watch::channel(SenderPark::default()).0,
+                told: AtomicU64::new(0),
+                kicks: AtomicU64::new(0),
             }),
         }
     }
@@ -208,6 +336,22 @@ impl TestClock {
         }
     }
 
+    /// A connection is being made.
+    pub(crate) fn connect_started(&self) {
+        self.inner.sender.send_modify(|s| s.connecting += 1);
+    }
+
+    /// A connection's making ended; one that failed fails its request,
+    /// which the sender has yet to take in.
+    pub(crate) fn connect_ended(&self, made: bool) {
+        self.inner.sender.send_modify(|s| {
+            s.connecting -= 1;
+            if !made {
+                s.wait = Wait::Busy;
+            }
+        });
+    }
+
     /// Move the wall clock alone by `us`, as a step of the system clock.
     pub fn step_wall(&self, us: i64) {
         let mut s = self.state();
@@ -215,17 +359,27 @@ impl TestClock {
     }
 
     /// Move both clocks forward by `by`, stopping at each timer due on the
-    /// way, and return once the monitor has packed every seal they start.
+    /// way. At each stop, wait until the monitor has packed every seal it
+    /// starts and the sender has taken it in; return once that holds at the
+    /// last stop.
     pub async fn advance(&self, by: Duration) {
         let target = {
             let s = self.state();
             s.mono_us.saturating_add(i64::try_from(by.as_micros()).unwrap_or(i64::MAX))
         };
-        self.settle().await;
+        self.quiesce(0).await;
         loop {
-            // The sealer's park is a stop too: its sleep registers only once
-            // polled, which can be after `settle` has seen the park.
-            let parked = self.inner.sealer.borrow().until_us;
+            // The sealer's and the sender's parks are stops too: a sleep
+            // registers only once polled, which can be after the park.
+            let sealer = self.inner.sealer.borrow().until_us;
+            let sender = match self.inner.sender.borrow().wait {
+                Wait::Timer { until_us, .. } | Wait::Response { until_us } => Some(until_us),
+                Wait::Busy | Wait::Work { .. } => None,
+            };
+            let parked = match (sealer, sender) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let to = {
                 let mut s = self.state();
                 let now = s.mono_us;
@@ -238,7 +392,7 @@ impl TestClock {
                 s.mono_us
             };
             self.inner.now.send_replace(to);
-            self.settle().await;
+            self.quiesce(0).await;
             if to >= target {
                 return;
             }
@@ -250,17 +404,67 @@ impl TestClock {
     pub async fn settle(&self) {
         let mut rx = self.inner.sealer.subscribe();
         loop {
-            let p = *rx.borrow_and_update();
-            let now = self.mono_us();
-            let asked = self.inner.asked.load(Ordering::SeqCst);
-            let parked = p.until_us.is_some_and(|u| u > now) && p.seen >= asked;
-            if !p.attached || p.done || parked {
+            if self.sealer_idle(*rx.borrow_and_update()) {
                 return;
             }
             if rx.changed().await.is_err() {
                 return;
             }
         }
+    }
+
+    fn sealer_idle(&self, p: Park) -> bool {
+        let now = self.mono_us();
+        let asked = self.inner.asked.load(Ordering::SeqCst);
+        let parked = p.until_us.is_some_and(|u| u > now) && p.seen >= asked;
+        !p.attached || p.done || parked
+    }
+
+    /// Wait until the sender has read `n` response heads.
+    pub async fn heads(&self, n: u64) {
+        let mut rx = self.inner.sender.subscribe();
+        while rx.borrow_and_update().heads < n {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Wait until the sealer is settled and the sender is done with its
+    /// first `answered` requests and waits on a body, a timer not yet due, or
+    /// the response to a request already on its connection, or has finished.
+    /// Returns the requests the sender has started, less those no connection
+    /// was made for; one in flight is the last of them.
+    pub async fn quiesce(&self, answered: u64) -> u64 {
+        let mut sealer = self.inner.sealer.subscribe();
+        let mut sender = self.inner.sender.subscribe();
+        loop {
+            let s = *sender.borrow_and_update();
+            let p = *sealer.borrow_and_update();
+            if self.sealer_idle(p) && self.sender_idle(s, answered) {
+                return s.requests;
+            }
+            tokio::select! {
+                r = sealer.changed() => if r.is_err() { return s.requests },
+                r = sender.changed() => if r.is_err() { return s.requests },
+            }
+        }
+    }
+
+    fn sender_idle(&self, s: SenderPark, answered: u64) -> bool {
+        if !s.attached || s.done {
+            return true;
+        }
+        let now = self.mono_us();
+        let told = self.inner.told.load(Ordering::SeqCst);
+        let kicks = self.inner.kicks.load(Ordering::SeqCst);
+        s.finished >= answered
+            && match s.wait {
+                Wait::Busy => false,
+                Wait::Work { seen } => seen.told >= told && seen.kicked >= kicks,
+                Wait::Timer { until_us, kicked } => until_us > now && kicked >= kicks,
+                Wait::Response { until_us } => until_us > now && s.connecting == 0,
+            }
     }
 
     async fn sleep_until(&self, deadline: Instant) {
@@ -371,6 +575,36 @@ mod tests {
         let _ = go.send(());
         adv.await.expect("advance");
         assert_eq!(*seen.lock().unwrap(), vec![1_000_000, 2_000_000, 3_000_000]);
+        assert_eq!(clock.mono_us(), 10_000_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_advance_stops_at_a_sender_park_whose_sleep_is_not_yet_polled() {
+        let clock = TestClock::new(0);
+        let c = Arc::new(Clock::Manual(clock.clone()));
+        let woke = Arc::new(Mutex::new(None));
+        let (c2, clock2, woke2) = (Arc::clone(&c), clock.clone(), Arc::clone(&woke));
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        c.sender_started();
+        let deadline = clock.instant_at(1_000_000);
+        c.sender_waits_until(deadline, c.sender_wakes());
+        tokio::spawn(async move {
+            // The retry wait is polled only after the clock has moved.
+            let _ = gate.await;
+            c2.sleep_until(deadline).await;
+            *woke2.lock().unwrap() = Some(clock2.mono_us());
+            c2.sender_waits(c2.sender_wakes());
+        });
+        let adv = tokio::spawn({
+            let clock = clock.clone();
+            async move { clock.advance(Duration::from_secs(10)).await }
+        });
+        while clock.mono_us() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let _ = go.send(());
+        adv.await.expect("advance");
+        assert_eq!(*woke.lock().unwrap(), Some(1_000_000));
         assert_eq!(clock.mono_us(), 10_000_000);
     }
 

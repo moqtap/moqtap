@@ -1,6 +1,8 @@
 //! How uploads reach ingest: directly, or through an HTTP `CONNECT` tunnel,
 //! with server certificates checked by the platform's verifier.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -18,7 +20,7 @@ use rustls::crypto::CryptoProvider;
 use rustls_platform_verifier::Verifier;
 use tower_service::Service;
 
-use crate::Error;
+use crate::{Error, TestClock};
 
 /// How uploads reach the ingest endpoint.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -92,8 +94,8 @@ type Https = HttpsConnector<HttpConnector>;
 type Tunneled = HttpsConnector<WithPort<Tunnel<Https>>>;
 
 pub(crate) enum HttpClient {
-    Direct(Client<Https, Full<Bytes>>),
-    Tunnel(Box<Client<Tunneled, Full<Bytes>>>),
+    Direct(Client<Watched<Https>, Full<Bytes>>),
+    Tunnel(Box<Client<Watched<Tunneled>, Full<Bytes>>>),
 }
 
 impl HttpClient {
@@ -114,6 +116,7 @@ impl HttpClient {
 pub(crate) fn client(
     proxy: Option<Intercept>,
     roots: Option<&[Vec<u8>]>,
+    clock: Option<TestClock>,
 ) -> Result<HttpClient, rustls::Error> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -133,7 +136,7 @@ pub(crate) fn client(
             .with_custom_certificate_verifier(Arc::new(verifier(provider)?))
             .with_no_client_auth(),
     };
-    Ok(with_tls(proxy, tls))
+    Ok(with_tls(proxy, tls, clock))
 }
 
 /// The platform's verifier. Where it reads a CA store from files (Linux and
@@ -149,18 +152,67 @@ fn verifier(provider: Arc<CryptoProvider>) -> Result<Verifier, rustls::Error> {
     }
 }
 
-fn with_tls(proxy: Option<Intercept>, tls: rustls::ClientConfig) -> HttpClient {
+fn with_tls(
+    proxy: Option<Intercept>,
+    tls: rustls::ClientConfig,
+    clock: Option<TestClock>,
+) -> HttpClient {
     let https =
         || HttpsConnectorBuilder::new().with_tls_config(tls.clone()).https_or_http().enable_http1();
     let builder = Client::builder(TokioExecutor::new());
     match proxy {
-        None => HttpClient::Direct(builder.build(https().build())),
+        None => HttpClient::Direct(builder.build(Watched(https().build(), clock))),
         Some(p) => {
             let mut tunnel = Tunnel::new(p.uri().clone(), https().build());
             if let Some(auth) = p.basic_auth() {
                 tunnel = tunnel.with_auth(auth.clone());
             }
-            HttpClient::Tunnel(Box::new(builder.build(https().wrap_connector(WithPort(tunnel)))))
+            let connector = https().wrap_connector(WithPort(tunnel));
+            HttpClient::Tunnel(Box::new(builder.build(Watched(connector, clock))))
+        }
+    }
+}
+
+/// Tells a manual clock while a connection is being made, so a harness
+/// knows a request in flight has reached its connection.
+#[derive(Clone)]
+pub(crate) struct Watched<C>(C, Option<TestClock>);
+
+impl<C> Service<Uri> for Watched<C>
+where
+    C: Service<Uri>,
+    C::Future: Send + 'static,
+{
+    type Response = C::Response;
+    type Error = C::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<C::Response, C::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), C::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let connecting = self.0.call(dst);
+        let Some(clock) = self.1.clone() else { return Box::pin(connecting) };
+        clock.connect_started();
+        let mut ended = Ended(Some(clock));
+        Box::pin(async move {
+            let made = connecting.await;
+            if let Some(clock) = ended.0.take() {
+                clock.connect_ended(made.is_ok());
+            }
+            made
+        })
+    }
+}
+
+/// Ends a connection's making when it is dropped unfinished.
+struct Ended(Option<TestClock>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        if let Some(clock) = self.0.take() {
+            clock.connect_ended(true);
         }
     }
 }
@@ -299,10 +351,10 @@ mod tests {
 
     #[test]
     fn the_platform_verifier_initialises() {
-        assert!(client(None, None).is_ok());
+        assert!(client(None, None, None).is_ok());
         let found = route(E, &Proxy::Url("http://proxy:3128".into()), env(&[])).unwrap();
-        assert!(client(found, None).is_ok());
-        assert!(client(None, Some(&[b"not a certificate".to_vec()])).is_err());
+        assert!(client(found, None, None).is_ok());
+        assert!(client(None, Some(&[b"not a certificate".to_vec()]), None).is_err());
     }
 
     #[tokio::test]
@@ -378,7 +430,7 @@ mod tests {
             .header("authorization", "Bearer mqt_sk_inside")
             .body(Full::new(Bytes::from_static(b"body")))
             .unwrap();
-        let resp = with_tls(found, tls).request(req).await.expect("request");
+        let resp = with_tls(found, tls, None).request(req).await.expect("request");
         assert_eq!(resp.status(), 204);
 
         let head = head_rx.await.unwrap();

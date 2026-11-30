@@ -12,7 +12,6 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -64,6 +63,9 @@ pub(crate) struct Track {
     pub tk: u64,
     /// Ingest accepted a body carrying the names.
     accepted: AtomicBool,
+    /// Its `trk` entry's length at the widest id and `k` and with no `span`
+    /// or `xg`: by key alone, and with its names.
+    entry: [usize; 2],
 }
 
 impl PartialEq for Track {
@@ -74,17 +76,24 @@ impl PartialEq for Track {
 
 impl Eq for Track {}
 
+/// By `tk`, which equal names share: a lookup hashes no name bytes.
 impl Hash for Track {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.ns.hash(h);
-        self.name.hash(h);
+        self.tk.hash(h);
     }
 }
 
 impl Track {
     pub(crate) fn new(ns: Vec<Vec<u8>>, name: Vec<u8>) -> Self {
         let tk = track_key(&ns, &name);
-        Track { ns, name, tk, accepted: AtomicBool::new(false) }
+        let b64 = |n: usize| n.div_ceil(3) * 4;
+        // `{"id":255,"tk":"…","k":20}`
+        let keyed = 25 + 16;
+        // `,"ns":["…",…],"name":"…"`
+        let fields = ns.iter().map(|f| b64(f.len()) + 3).sum::<usize>().saturating_sub(1);
+        let names = 18 + fields + b64(name.len());
+        let entry = [keyed, keyed + names];
+        Track { ns, name, tk, accepted: AtomicBool::new(false), entry }
     }
 
     /// Whether a body first sent now carries the names.
@@ -235,7 +244,7 @@ impl MarkKind {
         }
     }
 
-    fn has_n(self) -> bool {
+    pub(crate) fn has_n(self) -> bool {
         matches!(self, MarkKind::Pgg | MarkKind::Pog)
     }
 }
@@ -605,31 +614,6 @@ fn conn_json(c: &ConnRec) -> String {
     j.finish()
 }
 
-/// The gzipped size of a `trk` list of `tracks`, without spans or excluded
-/// groups, with names until a body carrying them is accepted.
-pub(crate) fn track_list_gz_len(tracks: &[Arc<Track>]) -> usize {
-    if tracks.is_empty() {
-        return 0;
-    }
-    let list: Vec<String> = tracks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let rec = TrackRec {
-                ns: t.ns.clone(),
-                name: t.name.clone(),
-                tk: t.tk,
-                named: t.names_needed(),
-                k: 0,
-                span: None,
-                xg: Vec::new(),
-            };
-            track_json(i, &rec)
-        })
-        .collect();
-    gzip(list.join(",").as_bytes()).len()
-}
-
 fn track_json(id: usize, t: &TrackRec) -> String {
     let mut j = Obj::new();
     j.int("id", id as i128);
@@ -763,6 +747,131 @@ pub(crate) fn encode_paces(paces: &[PaceIn]) -> Vec<u8> {
     w.0
 }
 
+/// Upper bounds on the bytes a body's parts take before compression, each
+/// at the widest value a field can hold where the fact does not fix it.
+pub(crate) mod bound {
+    use super::*;
+
+    /// Digits of the widest `u64`, and of a signed `i64` with its sign.
+    const U64_DIGITS: usize = 20;
+    /// A track's index in a body, below 256.
+    pub(crate) const TI: usize = 2;
+    /// A zigzag time or group difference against an earlier entry.
+    pub(crate) const DELTA: usize = 10;
+    /// A run's object count: a body has fewer than 2^14 objects, at two
+    /// bytes each at least.
+    pub(crate) const COUNT: usize = 2;
+    /// A pace histogram entry: a `u32` key difference and its count.
+    pub(crate) const PACE_KEY: usize = 5 + COUNT;
+    /// A `gdec` row, `[c,ti,n],`.
+    pub(crate) const GDEC_ROW: usize = 3 + 10 + 1 + 3 + 1 + 5 + 1;
+    /// A track's `span`, `,"span":[lo,hi]`.
+    pub(crate) const SPAN: usize = 11 + 2 * U64_DIGITS;
+    /// A `tail.conn` row, `[c,objects,bytes],`.
+    const TAIL_ROW: usize = 5 + 10 + 2 * U64_DIGITS;
+
+    /// The `xg` value of `leb` LEB bytes, in base64.
+    pub(crate) const fn xg(leb: usize) -> usize {
+        leb.div_ceil(3) * 4
+    }
+
+    /// The preamble frame.
+    pub(crate) fn preamble() -> usize {
+        let seal = Seal {
+            seq: u64::MAX,
+            from_us: i64::MIN,
+            through_us: i64::MIN,
+            ms: u64::MAX,
+            next_us: Some(i64::MIN),
+        };
+        4 + preamble_json(&"0".repeat(32), &[(u64::MAX, u64::MAX)], &seal).len()
+    }
+
+    /// Everything a body holds whatever its facts: the batch record with no
+    /// connection, track or `gdec` row, one descriptor per record kind, and
+    /// the `end` record.
+    pub(crate) fn fixed(sampled: bool) -> usize {
+        let batch = Batch {
+            source: "s".repeat(64),
+            instance_id: "0".repeat(32),
+            seq: u64::MAX,
+            is_final: false,
+            monitor_name: crate::upload::MONITOR_NAME,
+            monitor_version: crate::upload::MONITOR_VERSION,
+            tail: Tail {
+                last_rseq: Some(u64::MAX),
+                pre_drop_records: u64::MAX,
+                pre_drop_objects: u64::MAX,
+                conn: Vec::new(),
+            },
+            conns: Vec::new(),
+            tracks: Vec::new(),
+            gdec: vec![(0, 0, 0)],
+            start: Some((i64::MIN, i64::MIN)),
+            smp: sampled.then_some(u32::MAX),
+            timing: Timing::Group,
+        };
+        let sample = ClockSample {
+            o_us: i64::MIN,
+            r_us: u64::MAX,
+            at_us: i64::MIN,
+            pop: Some("x".repeat(16)),
+        };
+        let app = AppOffset { o_us: i64::MIN, e_us: u64::MAX, at_us: i64::MIN };
+        let clk = Clk {
+            base_us: i64::MIN,
+            epoch: u64::MAX,
+            res_us: u64::MAX,
+            sample: Some(sample),
+            app: Some(app),
+        };
+        let descriptors: usize = ["run", "mark", "pace"]
+            .iter()
+            .map(|t| 8 + descriptor(t, 2, MAX_RECORD_ENTRIES, u64::MAX).len())
+            .sum();
+        let end = record_frames(&[Record::End("shutdown")], 0, u64::MAX, Timing::Object).len();
+        4 + batch_json(&batch, &clk).len() + descriptors + end
+    }
+
+    /// A track's `trk` entry and its comma, without its `span`.
+    pub(crate) fn track(t: &Track, sampled: bool) -> usize {
+        // `,"xg":""` and base64's last group.
+        1 + t.entry[usize::from(t.names_needed())] + if sampled { 12 } else { 0 }
+    }
+
+    /// A connection's `conn` entry and `tail.conn` row, with their commas.
+    pub(crate) fn conn(relay: &str) -> usize {
+        let rec =
+            ConnRec { c: MAX_CONN_ORDINAL, draft: Some(u64::from(u16::MAX)), relay: relay.into() };
+        1 + conn_json(&rec).len() + TAIL_ROW
+    }
+
+    /// A `pev` record's frame.
+    pub(crate) fn pev(c: u64, track: bool, e: EventKind, code: Option<u64>, at_us: i64) -> usize {
+        let ev = PevIn { c, ti: track.then_some(255), e, code, at_us };
+        4 + pev_json(&ev, u64::MAX).len()
+    }
+
+    /// The most a gzip stream of `raw` bytes takes. Deflate falls back to a
+    /// stored block, five bytes over its input, when compressing would take
+    /// more; zlib ends a block every 16,383 symbols at the most, miniz less
+    /// often, and the last block may be empty. The gzip header and trailer
+    /// add 18.
+    pub(crate) const fn gzip(raw: usize) -> usize {
+        raw + 5 * (raw / 16_383 + 2) + 18
+    }
+
+    /// The most frame bytes a body holds and stays within [`SEAL_BYTES`].
+    pub(crate) fn frames_budget() -> usize {
+        let room = SEAL_BYTES - preamble();
+        let mut raw = room;
+        while gzip(raw) > room {
+            raw -= 1;
+        }
+        raw
+    }
+}
+
 /// A JSON object, keys in the order written.
 struct Obj(String);
 
@@ -834,6 +943,35 @@ mod tests {
         }
         for v in [0i64, -1, 63, -64, 64, i64::MIN, i64::MAX] {
             assert_eq!(zigzag_len(v), enc(&|w| w.t(v)).len(), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_tracks_entry_length_is_its_json_length() {
+        let cases: [(Vec<Vec<u8>>, Vec<u8>); 4] = [
+            (vec![], vec![]),
+            (vec![b"live".to_vec()], b"video".to_vec()),
+            (vec![vec![0xff; 7], vec![], b"a\"b".to_vec()], vec![0; 2]),
+            (vec![vec![1; 4000]], vec![2; 96]),
+        ];
+        for (ns, name) in cases {
+            let t = Track::new(ns.clone(), name.clone());
+            for named in [false, true] {
+                let rec = TrackRec {
+                    ns: ns.clone(),
+                    name: name.clone(),
+                    tk: t.tk,
+                    named,
+                    k: 20,
+                    span: None,
+                    xg: Vec::new(),
+                };
+                assert_eq!(
+                    t.entry[usize::from(named)],
+                    track_json(255, &rec).len(),
+                    "{ns:?} {named}"
+                );
+            }
         }
     }
 

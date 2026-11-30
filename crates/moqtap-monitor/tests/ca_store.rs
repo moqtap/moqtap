@@ -19,10 +19,13 @@ async fn start_falls_back_to_mozillas_roots() {
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     assert!(rustls_platform_verifier::Verifier::new(provider).is_err());
-    let m = Monitor::builder("enc-test-1", "mqt_sk_AAAAtestkeybody_testmac")
-        .endpoint("https://127.0.0.1:9")
-        .proxy(Proxy::Direct)
-        .start();
+    let m = Monitor::builder(
+        "enc-test-1",
+        "mqt_sk_aeaaaaaaabww64lumfyc23lpnzuxi33sfv2hizltoqwwwzlzfvzwky3smv2cc_orsxg5bnnvqwgljq",
+    )
+    .endpoint("https://127.0.0.1:9")
+    .proxy(Proxy::Direct)
+    .start();
     let _ = std::fs::remove_dir_all(&dir);
     m.expect("start").shutdown(Duration::from_millis(100)).await;
 }

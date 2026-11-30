@@ -8,7 +8,8 @@ use common::{published, read_body, try_read_body, unique, Body, Mock, Reply};
 use moqtap_monitor::{Delivery, Gap, Monitor, Rejected, Sent, State, Status, Timing};
 
 const SOURCE: &str = "enc-test-1";
-const KEY: &str = "mqt_sk_AAAAtestkeybody_testmac";
+const KEY: &str =
+    "mqt_sk_aeaaaaaaabww64lumfyc23lpnzuxi33sfv2hizltoqwwwzlzfvzwky3smv2cc_orsxg5bnnvqwgljq";
 const NS: [&str; 2] = ["live", "channel-7"];
 const UNIT: Duration = Duration::from_millis(20);
 
@@ -308,6 +309,33 @@ async fn a_refused_key_keeps_the_data_and_tries_again() {
     let groups: Vec<u64> =
         accepted(&mock).iter().flat_map(|b| b.runs.iter().map(|r| r.g)).collect();
     assert_eq!(groups, [0, 1]);
+}
+
+#[tokio::test]
+async fn what_shutdown_leaves_unsent_is_given_up_and_counted() {
+    let mock = Mock::start().await;
+    mock.hold_next();
+    let m = monitor(&mock);
+    let relay = m.connection("https://relay-a.example.net").unwrap();
+    relay.object_sent(&NS, "video", obj(0, 0, 1), None).unwrap();
+    assert_eq!(mock.wait_for(1, Duration::from_secs(5)).await.len(), 1);
+    let stats = m.shutdown(Duration::from_millis(300)).await;
+    assert_eq!(stats.state, State::ShutDown);
+    assert_eq!((stats.bodies_sent, stats.bodies_queued, stats.bytes_queued), (0, 0, 0));
+    // The body in flight and the final one at least.
+    assert!(stats.bodies_lost >= 2, "{stats:?}");
+}
+
+#[tokio::test]
+async fn a_dropped_monitor_sends_no_final_body() {
+    let mock = Mock::start().await;
+    let m = long(&mock);
+    let relay = m.connection("https://relay-a.example.net").unwrap();
+    relay.object_sent(&NS, "video", obj(0, 0, 1), None).unwrap();
+    drop(relay);
+    drop(m);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(mock.uploads().is_empty(), "{} uploads", mock.uploads().len());
 }
 
 #[tokio::test]

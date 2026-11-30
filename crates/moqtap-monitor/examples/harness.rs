@@ -172,6 +172,12 @@ impl Harness {
                 clock.advance(Duration::from_millis(ms)).await;
                 Ok(Map::new())
             }
+            "settle" => {
+                let answered = uint(cmd, "answered")?;
+                let clock = self.clock.as_ref().ok_or(Fail("not_started"))?;
+                let requests = clock.quiesce(answered).await;
+                Ok(fields(json!({ "requests": requests.to_string() })))
+            }
             "step_wall" => {
                 let ms = int(cmd, "ms")?;
                 let clock = self.clock.as_ref().ok_or(Fail("not_started"))?;
@@ -199,9 +205,6 @@ impl Harness {
     fn start(&mut self, cmd: &Map<String, Value>) -> Reply {
         if self.clock.is_some() {
             return Err(Fail("already_started"));
-        }
-        if cmd.get("spool_dir").is_some_and(|v| !v.is_null()) {
-            return Err(Fail("unsupported"));
         }
         let clock = TestClock::new(int(cmd, "wall_us")?);
         let mut b: MonitorBuilder =
