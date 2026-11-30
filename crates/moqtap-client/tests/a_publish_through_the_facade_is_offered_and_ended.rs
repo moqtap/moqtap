@@ -36,9 +36,10 @@
 //!   wherever its draft keeps it, so a facade that dropped it, or handed it to
 //!   the wrong argument, reads as absent.
 //! * **Where it travels.** The control stream through draft-16, its own
-//!   bidirectional stream from draft-17 — and there the done is followed by a
-//!   FIN, which the peer checks for: a stream left open would end with the
-//!   handle's reset, which cancels a publication the caller had completed.
+//!   bidirectional stream from draft-17 — and there the PUBLISH_DONE is
+//!   followed by a FIN, which the peer checks for: a stream left open would
+//!   end with the handle's reset, which cancels a publication the caller had
+//!   completed.
 //!
 //! # What the peer does
 //!
@@ -123,8 +124,8 @@ fn forward_text(message: &AnyControlMessage) -> String {
     "absent".to_string()
 }
 
-/// Render an offer or a done: its name and type, then whichever of the fields
-/// below it carries, in this order.
+/// Render a PUBLISH, SUBSCRIBE_DONE or PUBLISH_DONE: its name and type, then
+/// whichever of the fields below it carries, in this order.
 fn describe(message: &AnyControlMessage) -> String {
     let fields = message.fields();
     let mut rendered = Vec::new();
@@ -218,7 +219,7 @@ impl PeerStream {
         let mut tmp = [0u8; 64];
         match self.recv.read(&mut tmp).await {
             Ok(None) => true,
-            Ok(Some(n)) => panic!("more after the done: {:?}", &tmp[..n]),
+            Ok(Some(n)) => panic!("more after the PUBLISH_DONE: {:?}", &tmp[..n]),
             Err(_) => false,
         }
     }
@@ -277,9 +278,13 @@ async fn end(conn: &mut AnyConnection, handle: &mut AnyRequest) -> Result<(), St
         conn.publish_done(handle, v(TRACK_ENDED), v(STREAMS_OPENED), b"probe complete".to_vec()),
     )
     .await
-    .expect("the done did not finish")
+    .expect("publish_done did not finish")
     .map_err(|e| {
-        assert!(e.is_local(), "a done refused for want of an acceptance is this side's: {e}");
+        assert!(
+            e.is_local(),
+            "a SUBSCRIBE_DONE or PUBLISH_DONE refused for want of an acceptance \
+             is this side's: {e}"
+        );
         e.to_string()
     })
 }
@@ -327,9 +332,9 @@ macro_rules! control_stream_gates {
             }
 
             /// Handshake, read the offer, answer it, and — when it was
-            /// accepted — read the done. A rejecting peer holds the connection
-            /// until the client closes it, so the client's read of the
-            /// rejection never races a close.
+            /// accepted — read the SUBSCRIBE_DONE or PUBLISH_DONE. A rejecting
+            /// peer holds the connection until the client closes it, so the
+            /// client's read of the rejection never races a close.
             async fn serve(server: quinn::Endpoint, accept: bool) -> Vec<String> {
                 let conn = server.accept().await.expect("accept").await.expect("tls handshake");
                 let (mut send, recv) = conn.accept_bi().await.expect("accept_bi");
@@ -346,7 +351,12 @@ macro_rules! control_stream_gates {
                 seen.push(describe(&offer));
                 if accept {
                     send.write_all(&accept_bytes(id)).await.expect("write the acceptance");
-                    seen.push(describe(&control.read_control().await.expect("read the done")));
+                    seen.push(describe(
+                        &control
+                            .read_control()
+                            .await
+                            .expect("read the SUBSCRIBE_DONE or PUBLISH_DONE"),
+                    ));
                 } else {
                     send.write_all(&reject_bytes(id)).await.expect("write the rejection");
                     conn.closed().await;
@@ -355,7 +365,7 @@ macro_rules! control_stream_gates {
             }
 
             #[tokio::test]
-            async fn an_accepted_offer_is_ended_with_this_drafts_done() {
+            async fn an_accepted_offer_is_ended_with_subscribe_done_or_publish_done() {
                 common::init_crypto();
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint, true));
@@ -639,9 +649,9 @@ macro_rules! request_stream_gates {
             }
 
             /// Handshake, read the offer on its own stream, answer it, and —
-            /// when it was accepted — read the done and how the stream ended.
-            /// A rejecting peer holds the connection until the client closes
-            /// it.
+            /// when it was accepted — read the PUBLISH_DONE and how the stream
+            /// ended. A rejecting peer holds the connection until the client
+            /// closes it.
             async fn serve(server: quinn::Endpoint, accept: bool) -> (Vec<String>, Option<bool>) {
                 let conn = server.accept().await.expect("accept").await.expect("tls handshake");
                 let mut control =
@@ -656,7 +666,9 @@ macro_rules! request_stream_gates {
                 let mut fin = None;
                 if accept {
                     answer.write_all(&accept_bytes()).await.expect("write the acceptance");
-                    seen.push(describe(&request.read_control().await.expect("read the done")));
+                    seen.push(describe(
+                        &request.read_control().await.expect("read the PUBLISH_DONE"),
+                    ));
                     fin = Some(request.ends_with_fin().await);
                 } else {
                     answer.write_all(&reject_bytes()).await.expect("write the rejection");
@@ -825,7 +837,8 @@ request_stream_gates!(
 );
 
 /// Draft-11, the last draft without PUBLISH: the offer is refused before
-/// anything reaches the wire, and so is a done for a handle no offer made.
+/// anything reaches the wire, and so is `publish_done` for a handle no offer
+/// made.
 #[cfg(feature = "draft11")]
 mod draft11 {
     use super::*;
