@@ -55,6 +55,12 @@
 //! alias as an argument where `subscribe` reads it off the endpoint — see its
 //! docs for why that is not an inconsistency.
 //!
+//! # The largest location
+//!
+//! Every gate answers with a largest location and asserts it reads back. It
+//! travels as SUBSCRIBE_OK's own fields through draft-14 and as the
+//! LARGEST_OBJECT parameter from draft-15, in that draft's varint encoding.
+//!
 //! # A message that is not a request is still returned
 //!
 //! The control-stream gates end by having the peer send a GOAWAY, which is not
@@ -86,9 +92,9 @@ use std::time::Duration;
 use common::render;
 use moqtap_client::dispatch::{AnyArrival, AnyClientConfig, AnyConnection, AnyTransportType};
 use moqtap_codec::dispatch::AnyControlMessage;
-use moqtap_codec::fields::FieldValue;
+use moqtap_codec::fields::{FieldMap, FieldValue};
 use moqtap_codec::kvp::{KeyValuePair, KvpValue};
-use moqtap_codec::types::TrackNamespace;
+use moqtap_codec::types::{Location, TrackNamespace};
 use moqtap_codec::varint::VarInt;
 use moqtap_codec::version::DraftVersion;
 
@@ -117,6 +123,41 @@ const OUR_ALIAS: u64 = 7;
 /// constant and fails under `RUSTFLAGS="-D warnings"`.
 #[cfg(feature = "draft11")]
 const THEIR_ALIAS: u64 = 4;
+
+/// The largest location this side answers with, chosen so that each varint
+/// encoding writes it differently. Object 200 is two bytes as a MoQT varint and
+/// a QUIC varint alike, while group 2^42 is eight bytes as a QUIC varint, seven
+/// under draft-18's MoQT encoding, and eight under draft-17's, which has no
+/// seven-byte length and refuses one. Draft-17's eight bytes still read back
+/// under draft-18, so that one mistake is not caught.
+fn largest_location() -> Location {
+    Location { group: v(1 << 42), object: v(200) }
+}
+
+/// [`largest_location`] as [`describe`] renders it.
+fn largest_text() -> String {
+    format!("{}/200", 1u64 << 42)
+}
+
+/// The largest location a SUBSCRIBE_OK reports: a field through draft-14, and
+/// the LARGEST_OBJECT parameter (Type 0x09) from draft-15.
+fn largest(fields: &FieldMap) -> Option<String> {
+    let at = fields.get("largest_location").or_else(|| match fields.get("parameters") {
+        Some(FieldValue::Array(parameters)) => parameters.iter().find_map(|p| match p {
+            FieldValue::Map(m) if m.get("type") == Some(&FieldValue::Text("0x9".into())) => {
+                m.get("value")
+            }
+            _ => None,
+        }),
+        _ => None,
+    });
+    match at? {
+        FieldValue::Map(m) => {
+            Some(format!("{}/{}", field_text(m.get("group")?), field_text(m.get("object")?)))
+        }
+        other => Some(format!("unreadable {other:?}")),
+    }
+}
 
 fn v(n: u64) -> VarInt {
     VarInt::from_u64(n).expect("fixture value fits a varint")
@@ -156,7 +197,7 @@ fn field_text(value: &FieldValue) -> String {
 }
 
 /// Render a decoded message: its name, its type number, and whichever of the
-/// two fields this file asserts on it carries.
+/// Request ID, Track Alias and largest location it carries.
 ///
 /// A field a draft does not have is rendered as absent rather than as empty,
 /// which is the whole of the draft-11 claim: its SUBSCRIBE_OK has no
@@ -169,6 +210,9 @@ fn describe(message: &AnyControlMessage) -> String {
         if let Some(value) = fields.get(name) {
             rendered.push((name, field_text(value)));
         }
+    }
+    if let Some(at) = largest(&fields) {
+        rendered.push(("largest", at));
     }
     render(message.message_type_name(), message.message_type_id(), &rendered)
 }
@@ -328,10 +372,13 @@ macro_rules! control_stream_gate {
                     "{DRAFT:?} carries inbound requests on the shared control stream"
                 );
 
-                tokio::time::timeout(PATIENCE, conn.accept_subscribe(&mut request, v(OUR_ALIAS)))
-                    .await
-                    .expect("the answer did not finish")
-                    .expect("answer the peer's SUBSCRIBE");
+                tokio::time::timeout(
+                    PATIENCE,
+                    conn.accept_subscribe(&mut request, v(OUR_ALIAS), Some(largest_location())),
+                )
+                .await
+                .expect("the answer did not finish")
+                .expect("answer the peer's SUBSCRIBE");
 
                 // The GOAWAY the peer sends afterwards is not a request and has
                 // no handle, and must still be handed back rather than skipped.
@@ -398,7 +445,11 @@ control_stream_gate!(
         parameters: Vec::new(),
     },
     // No `track_alias`: the field does not exist on this draft's answer.
-    render("subscribe_ok", 0x04, &[("request_id", PEER_REQUEST_ID.to_string())])
+    render(
+        "subscribe_ok",
+        0x04,
+        &[("request_id", PEER_REQUEST_ID.to_string()), ("largest", largest_text())]
+    )
 );
 
 control_stream_gate!(
@@ -433,7 +484,11 @@ control_stream_gate!(
     render(
         "subscribe_ok",
         0x04,
-        &[("request_id", PEER_REQUEST_ID.to_string()), ("track_alias", OUR_ALIAS.to_string()),]
+        &[
+            ("request_id", PEER_REQUEST_ID.to_string()),
+            ("track_alias", OUR_ALIAS.to_string()),
+            ("largest", largest_text())
+        ]
     )
 );
 
@@ -468,7 +523,11 @@ control_stream_gate!(
     render(
         "subscribe_ok",
         0x04,
-        &[("request_id", PEER_REQUEST_ID.to_string()), ("track_alias", OUR_ALIAS.to_string()),]
+        &[
+            ("request_id", PEER_REQUEST_ID.to_string()),
+            ("track_alias", OUR_ALIAS.to_string()),
+            ("largest", largest_text())
+        ]
     )
 );
 
@@ -502,7 +561,11 @@ control_stream_gate!(
     render(
         "subscribe_ok",
         0x04,
-        &[("request_id", PEER_REQUEST_ID.to_string()), ("track_alias", OUR_ALIAS.to_string()),]
+        &[
+            ("request_id", PEER_REQUEST_ID.to_string()),
+            ("track_alias", OUR_ALIAS.to_string()),
+            ("largest", largest_text())
+        ]
     )
 );
 
@@ -529,7 +592,11 @@ control_stream_gate!(
     render(
         "subscribe_ok",
         0x04,
-        &[("request_id", PEER_REQUEST_ID.to_string()), ("track_alias", OUR_ALIAS.to_string()),]
+        &[
+            ("request_id", PEER_REQUEST_ID.to_string()),
+            ("track_alias", OUR_ALIAS.to_string()),
+            ("largest", largest_text())
+        ]
     )
 );
 
@@ -553,7 +620,11 @@ control_stream_gate!(
     render(
         "subscribe_ok",
         0x04,
-        &[("request_id", PEER_REQUEST_ID.to_string()), ("track_alias", OUR_ALIAS.to_string()),]
+        &[
+            ("request_id", PEER_REQUEST_ID.to_string()),
+            ("track_alias", OUR_ALIAS.to_string()),
+            ("largest", largest_text())
+        ]
     )
 );
 
@@ -635,10 +706,13 @@ macro_rules! request_stream_gate {
                     "{DRAFT:?} gives every request a stream of its own"
                 );
 
-                tokio::time::timeout(PATIENCE, conn.accept_subscribe(&mut request, v(OUR_ALIAS)))
-                    .await
-                    .expect("the answer did not finish")
-                    .expect("answer the peer's SUBSCRIBE");
+                tokio::time::timeout(
+                    PATIENCE,
+                    conn.accept_subscribe(&mut request, v(OUR_ALIAS), Some(largest_location())),
+                )
+                .await
+                .expect("the answer did not finish")
+                .expect("answer the peer's SUBSCRIBE");
 
                 let seen = tokio::time::timeout(PATIENCE * 2, peer)
                     .await
@@ -646,7 +720,11 @@ macro_rules! request_stream_gate {
                     .expect("the peer task");
                 assert_eq!(
                     seen,
-                    render("subscribe_ok", 0x04, &[("track_alias", OUR_ALIAS.to_string())]),
+                    render(
+                        "subscribe_ok",
+                        0x04,
+                        &[("track_alias", OUR_ALIAS.to_string()), ("largest", largest_text())]
+                    ),
                     "{DRAFT:?} answers on the request's own stream, with no Request ID"
                 );
             }

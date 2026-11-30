@@ -6270,10 +6270,15 @@ impl AnyConnection {
     /// this build carries**.
     ///
     /// `request` is the handle from [`AnyArrival::Subscribe`]. What the unified
-    /// shape cannot express is defaulted: no expiry, ascending group order, no
-    /// largest location, and no parameters, properties or track extensions —
-    /// every draft's own `Connection::subscribe_ok` is reachable through the
-    /// variant for a responder that wants any of them.
+    /// shape cannot express is defaulted: no expiry, ascending group order, and
+    /// no parameters beyond those, properties or track extensions — every draft's own
+    /// `Connection::subscribe_ok` is reachable through the variant for a
+    /// responder that wants any of them.
+    ///
+    /// `largest_location` is the largest object published on the track, and
+    /// `None` when none has been. Drafts 07 through 14 write it as SUBSCRIBE_OK's
+    /// Content Exists flag and the location after it; drafts 15 and later as the
+    /// LARGEST_OBJECT parameter.
     ///
     /// # The Track Alias, and why it *is* an argument here
     ///
@@ -6311,6 +6316,7 @@ impl AnyConnection {
         &mut self,
         request: &mut AnyInboundRequest,
         track_alias: moqtap_codec::varint::VarInt,
+        largest_location: Option<moqtap_codec::types::Location>,
     ) -> Result<(), AnyConnectionError> {
         use moqtap_codec::varint::VarInt;
 
@@ -6326,7 +6332,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6337,7 +6343,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6348,7 +6354,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6359,7 +6365,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6370,7 +6376,7 @@ impl AnyConnection {
                     *request_id,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6384,7 +6390,7 @@ impl AnyConnection {
                     track_alias,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6396,7 +6402,7 @@ impl AnyConnection {
                     track_alias,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
@@ -6408,22 +6414,32 @@ impl AnyConnection {
                     track_alias,
                     never_expires,
                     moqtap_codec::types::GroupOrder::Ascending,
-                    None,
+                    largest_location,
                     Vec::new(),
                 )
                 .await
                 .map_err(AnyConnectionError::from),
             // Draft-15 turned expiry and group order into parameters, so the
-            // two arguments above become an empty list rather than defaults.
+            // two arguments above are left out rather than defaulted.
             #[cfg(feature = "draft15")]
             (Self::Draft15(c), AnyInboundRequest::ControlPlane { request_id, .. }) => c
-                .subscribe_ok(*request_id, track_alias, Vec::new())
+                .subscribe_ok(
+                    *request_id,
+                    track_alias,
+                    largest_object_parameter(largest_location, |v, buf| v.encode(buf)),
+                )
                 .await
                 .map_err(AnyConnectionError::from),
-            // Draft-16 added a Track Extensions list beside the parameters.
+            // Draft-16 added a Track Extensions list after the parameters;
+            // `subscribe_ok` takes it first.
             #[cfg(feature = "draft16")]
             (Self::Draft16(c), AnyInboundRequest::ControlPlane { request_id, .. }) => c
-                .subscribe_ok(*request_id, track_alias, Vec::new(), Vec::new())
+                .subscribe_ok(
+                    *request_id,
+                    track_alias,
+                    Vec::new(),
+                    largest_object_parameter(largest_location, |v, buf| v.encode(buf)),
+                )
                 .await
                 .map_err(AnyConnectionError::from),
             // Drafts 17 through 20: the response goes back on the request's own
@@ -6436,7 +6452,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt17>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -6450,7 +6468,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt18>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -6464,7 +6484,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt18>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -6478,7 +6500,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt18>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -6492,7 +6516,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt18>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -6506,7 +6532,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt18>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -6520,7 +6548,9 @@ impl AnyConnection {
                     s,
                     SubscribeOk {
                         track_alias,
-                        parameters: Vec::new(),
+                        parameters: largest_object_parameter(largest_location, |v, buf| {
+                            v.encode_moqt::<moqtap_codec::varint::Moqt18>(buf)
+                        }),
                         track_properties: Vec::new(),
                     },
                 )
@@ -7793,6 +7823,41 @@ fn parameter_group_order(parameters: &[KeyValuePair]) -> moqtap_codec::types::Gr
         Some(KvpValue::Varint(v)) if v.into_inner() == 0x2 => GroupOrder::Descending,
         _ => GroupOrder::Ascending,
     }
+}
+
+/// SUBSCRIBE_OK's largest location as drafts 15-23 carry it: a LARGEST_OBJECT
+/// parameter, Type 0x09, or none when nothing has been published.
+/// draft-15 Section 9.2.1.9: "It is a length-prefixed Location structure";
+/// draft-17 Section 9.3.9: "The LARGEST_OBJECT parameter (Parameter Type 0x9)
+/// is a Location." The two varints are written in the draft's own encoding,
+/// which `encode` supplies.
+#[cfg(any(
+    feature = "draft15",
+    feature = "draft16",
+    feature = "draft17",
+    feature = "draft18",
+    feature = "draft19",
+    feature = "draft20",
+    feature = "draft21",
+    feature = "draft22",
+    feature = "draft23",
+))]
+fn largest_object_parameter(
+    at: Option<moqtap_codec::types::Location>,
+    encode: fn(moqtap_codec::varint::VarInt, &mut Vec<u8>),
+) -> Vec<KeyValuePair> {
+    use moqtap_codec::kvp::KvpValue;
+    at.map(|at| {
+        let mut value = Vec::new();
+        encode(at.group, &mut value);
+        encode(at.object, &mut value);
+        KeyValuePair {
+            key: moqtap_codec::varint::VarInt::from_u64_moqt(0x09),
+            value: KvpValue::Bytes(value),
+        }
+    })
+    .into_iter()
+    .collect()
 }
 
 /// Whether a FETCH carries a Range Filter, Parameter Types 0x25-0x29

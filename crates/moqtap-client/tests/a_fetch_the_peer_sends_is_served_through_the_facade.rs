@@ -477,7 +477,7 @@ async fn client_joining(conn: &mut AnyConnection, cases: &[JoiningCase]) {
     let AnyServedArrival::Subscribe { request: mut subscription, .. } = arrival else {
         panic!("the SUBSCRIBE did not come back as one");
     };
-    conn.accept_subscribe(&mut subscription, v(7)).await.expect("accept the SUBSCRIBE");
+    conn.accept_subscribe(&mut subscription, v(7), None).await.expect("accept the SUBSCRIBE");
     for (n, case) in cases.iter().enumerate() {
         let arrival = tokio::time::timeout(PATIENCE, conn.recv_inbound_serving_fetch())
             .await
