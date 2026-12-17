@@ -138,7 +138,7 @@ async fn the_request_opens_a_bidirectional_stream_of_its_own() {
         }
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let stream =
         conn.subscribe_namespace(ns(), varint(0), vec![]).await.expect("subscribe_namespace");
     let seen = peer.await.expect("peer task");
@@ -183,7 +183,7 @@ async fn the_answer_and_its_namespaces_come_back_on_that_stream() {
         let _ = conn.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let mut stream =
         conn.subscribe_namespace(ns(), varint(0), vec![]).await.expect("subscribe_namespace");
 
@@ -225,7 +225,7 @@ async fn the_peers_fin_withdraws_the_subscription() {
         let _ = conn.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let mut stream =
         conn.subscribe_namespace(ns(), varint(0), vec![]).await.expect("subscribe_namespace");
     let id = stream.request_id();
@@ -236,10 +236,12 @@ async fn the_peers_fin_withdraws_the_subscription() {
         .expect("a clean end is not an error");
     assert!(end.is_none(), "a FIN ends the stream rather than delivering a message, got {end:?}");
 
-    let owed = conn.endpoint_mut().receive_on_namespace_stream(
-        id,
-        &ControlMessage::RequestOk(RequestOk { request_id: id, parameters: vec![] }),
-    );
+    let owed = conn.with_endpoint_mut(|ep| {
+        ep.receive_on_namespace_stream(
+            id,
+            &ControlMessage::RequestOk(RequestOk { request_id: id, parameters: vec![] }),
+        )
+    });
     assert!(
         owed.is_err(),
         "the answer owed to a withdrawn subscription must be refused, got {owed:?}"
@@ -269,7 +271,7 @@ async fn the_peers_reset_withdraws_the_subscription() {
         let _ = conn.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let mut stream =
         conn.subscribe_namespace(ns(), varint(0), vec![]).await.expect("subscribe_namespace");
     let id = stream.request_id();
@@ -279,10 +281,12 @@ async fn the_peers_reset_withdraws_the_subscription() {
         .expect("the peer's reset never arrived");
     assert!(outcome.is_err(), "a reset is an error to the reader, got {outcome:?}");
 
-    let owed = conn.endpoint_mut().receive_on_namespace_stream(
-        id,
-        &ControlMessage::RequestOk(RequestOk { request_id: id, parameters: vec![] }),
-    );
+    let owed = conn.with_endpoint_mut(|ep| {
+        ep.receive_on_namespace_stream(
+            id,
+            &ControlMessage::RequestOk(RequestOk { request_id: id, parameters: vec![] }),
+        )
+    });
     assert!(owed.is_err(), "the answer owed to a reset subscription must be refused, got {owed:?}");
     conn.close(0, b"done");
     let _ = peer.await;
@@ -335,17 +339,19 @@ async fn dropping_the_handle_finishes_the_stream_and_leaves_the_record() {
         );
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let stream =
         conn.subscribe_namespace(ns(), varint(0), vec![]).await.expect("subscribe_namespace");
     let id = stream.request_id();
     tokio::time::timeout(PATIENCE, arrived_rx).await.expect("the peer never got the request").ok();
     drop(stream);
 
-    let still_there = conn.endpoint_mut().receive_on_namespace_stream(
-        id,
-        &ControlMessage::RequestOk(RequestOk { request_id: id, parameters: vec![] }),
-    );
+    let still_there = conn.with_endpoint_mut(|ep| {
+        ep.receive_on_namespace_stream(
+            id,
+            &ControlMessage::RequestOk(RequestOk { request_id: id, parameters: vec![] }),
+        )
+    });
     assert!(
         still_there.is_ok(),
         "a drop holds the stream and not the session, so the record stands: {still_there:?}"
@@ -401,7 +407,7 @@ async fn the_peers_subscription_is_answered_on_its_own_stream() {
         }
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let (request, mut stream) = tokio::time::timeout(PATIENCE, conn.accept_namespace_stream())
         .await
         .expect("the peer's stream never arrived")
@@ -409,10 +415,11 @@ async fn the_peers_subscription_is_answered_on_its_own_stream() {
     assert!(matches!(request, ControlMessage::SubscribeNamespace(_)), "got {request:?}");
     assert_eq!(stream.request_id(), varint(1));
     assert_eq!(
-        conn.endpoint()
+        conn.with_endpoint(|ep| ep
             .pending_subscribe_namespace(varint(1))
             .expect("the request the peer opened the stream with must be on record")
-            .namespace_prefix,
+            .namespace_prefix
+            .clone()),
         ns(),
         "the record should name the prefix that arrived on the wire"
     );
@@ -467,7 +474,7 @@ async fn a_subscription_withdrawn_before_the_answer_is_not_answered() {
         let _ = conn.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let (_request, mut stream) = tokio::time::timeout(PATIENCE, conn.accept_namespace_stream())
         .await
         .expect("the peer's stream never arrived")
@@ -512,7 +519,7 @@ async fn a_subscription_this_endpoint_made_is_not_ours_to_answer() {
         let _ = conn.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let mut stream =
         conn.subscribe_namespace(ns(), varint(0), vec![]).await.expect("subscribe_namespace");
     let outcome = conn.respond_ok_on_namespace_stream(&mut stream, vec![]).await;
@@ -567,7 +574,7 @@ async fn a_bidi_stream_that_begins_with_the_wrong_message_closes_the_session() {
         }
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let outcome = tokio::time::timeout(PATIENCE, conn.accept_namespace_stream())
         .await
         .expect("the peer's stream never arrived")
@@ -636,7 +643,7 @@ async fn a_namespace_on_the_control_stream_is_refused_without_closing() {
         );
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     for nth in 1..=2 {
         let outcome = tokio::time::timeout(PATIENCE, conn.recv_and_dispatch())
             .await
@@ -736,7 +743,7 @@ async fn an_overlapping_namespace_subscription_is_refused_on_its_own_stream() {
         }
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config()).await.expect("client connect");
     let (_, mut first) = tokio::time::timeout(PATIENCE, conn.accept_namespace_stream())
         .await
         .expect("the peer's first stream never arrived")

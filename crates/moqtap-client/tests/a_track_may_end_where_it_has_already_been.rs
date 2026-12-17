@@ -592,7 +592,7 @@ macro_rules! bidirectional_control_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint, traffic));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )
@@ -777,7 +777,7 @@ macro_rules! unidirectional_control_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint, traffic));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )

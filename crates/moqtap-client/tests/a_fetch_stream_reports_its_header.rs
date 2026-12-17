@@ -138,16 +138,16 @@ async fn accepting_a_fetch_stream_reports_the_header_it_decoded() {
         let _ = quic.closed().await;
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     // Attached after the handshake, which does not keep the setup traffic out
-    // of the recording: `set_observer` drains `pending_events` into the new
+    // of the recording: `set_observer` replays the buffered handshake to the new
     // observer, so the two CLIENT_SETUP/SERVER_SETUP `ControlMessage`s and the
     // `SetupComplete` arrive first. That is why the ordering assertion below
     // is relative rather than positional.
     let recorder = Recorder::new();
-    conn.set_observer(Box::new(recorder.clone()));
+    conn.set_observer(Arc::new(recorder.clone()));
 
     let (header, _stream) = tokio::time::timeout(PATIENCE, conn.accept_fetch_stream())
         .await

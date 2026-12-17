@@ -160,7 +160,7 @@ async fn a_malformed_authorization_token_closes_the_quic_connection() {
         }
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     let err =

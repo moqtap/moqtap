@@ -1587,6 +1587,11 @@ impl Endpoint {
         }))
     }
 
+    /// The SUBSCRIBE the peer sent under `request_id`, while it is held.
+    pub(crate) fn peer_subscribe(&self, request_id: u64) -> Option<&Subscribe> {
+        self.inbound_subscribes.get(&request_id).map(|sub| &sub.message)
+    }
+
     /// Build the SUBSCRIBE_DONE ending a subscription this endpoint accepted.
     ///
     /// `stream_count` is the number of data streams the subscription opened.

@@ -291,14 +291,14 @@ async fn a_subscription_asks_for_a_fill_reads_its_stream_and_takes_a_state_notif
     let (endpoint, addr) = common::spawn_server(&[DraftVersion::Draft21.quic_alpn()]);
     let peer = tokio::spawn(serve(endpoint));
 
-    let mut conn =
+    let conn =
         tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), client_config()))
             .await
             .expect("connect did not finish")
             .expect("connect");
 
     let recorder = Arc::new(Recorder::default());
-    conn.set_observer(Box::new(Shared(Arc::clone(&recorder))));
+    conn.set_observer(Arc::new(Shared(Arc::clone(&recorder))));
 
     // ── the SUBSCRIBE, carrying the fill ──
     let fill = FillParameters::inherited()
@@ -313,7 +313,7 @@ async fn a_subscription_asks_for_a_fill_reads_its_stream_and_takes_a_state_notif
             .expect("subscribe");
     let request_id = request.request_id();
     assert!(
-        conn.endpoint().fill_requested(request_id),
+        conn.with_endpoint(|ep| ep.fill_requested(request_id)),
         "a SUBSCRIBE carrying FILL_PARAMETERS is a subscription that asked for a fill"
     );
 
@@ -337,13 +337,13 @@ async fn a_subscription_asks_for_a_fill_reads_its_stream_and_takes_a_state_notif
         request_id.into_inner(),
         "Section 3.4 puts the SUBSCRIBE's Request ID on the initial fill's header"
     );
-    assert_eq!(conn.endpoint().open_fill_streams(request_id), 1);
-    assert_eq!(conn.endpoint().fill_streams_opened(request_id), 1);
+    assert_eq!(conn.with_endpoint(|ep| ep.open_fill_streams(request_id)), 1);
+    assert_eq!(conn.with_endpoint(|ep| ep.fill_streams_opened(request_id)), 1);
 
-    conn.endpoint_mut().on_fill_stream_ended(request_id);
-    assert_eq!(conn.endpoint().open_fill_streams(request_id), 0);
+    conn.with_endpoint_mut(|ep| ep.on_fill_stream_ended(request_id));
+    assert_eq!(conn.with_endpoint(|ep| ep.open_fill_streams(request_id)), 0);
     assert_eq!(
-        conn.endpoint().active_subscription_count(),
+        conn.with_endpoint(|ep| ep.active_subscription_count()),
         1,
         "Section 3.4.1: ending a fill fetch stream does not affect the subscription"
     );
@@ -361,7 +361,7 @@ async fn a_subscription_asks_for_a_fill_reads_its_stream_and_takes_a_state_notif
         other => panic!("expected a PUBLISH_STATE_NOTIFY, got {other:?}"),
     }
     assert!(
-        !conn.endpoint().has_unanswered_update(request_id),
+        !conn.with_endpoint(|ep| ep.has_unanswered_update(request_id)),
         "Section 9.10 makes the notify unilateral: nothing is owed in reply"
     );
 

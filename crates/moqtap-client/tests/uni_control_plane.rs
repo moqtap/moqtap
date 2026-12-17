@@ -2142,7 +2142,7 @@ macro_rules! uni_control_plane_gates {
                 let (conn, peer, mut seen) = connected().await;
 
                 assert_eq!(
-                    conn.endpoint().session_state(),
+                    conn.with_endpoint(|ep| ep.session_state()),
                     SessionState::Active,
                     "{} session should be active once SETUP has been exchanged",
                     $draft_label
@@ -2504,7 +2504,7 @@ macro_rules! uni_control_plane_gates {
             /// put the cancel from the moment the stream is open.
             #[tokio::test]
             async fn cancelling_a_request_records_it_at_the_endpoint() {
-                let (mut conn, peer, mut seen) = connected().await;
+                let (conn, peer, mut seen) = connected().await;
 
                 let mut request = conn
                     .subscribe(namespace(), TRACK_ONE.to_vec(), Vec::new())
@@ -2529,7 +2529,7 @@ macro_rules! uni_control_plane_gates {
                     $draft_label
                 );
 
-                let late = conn.endpoint_mut().receive_subscribe_ok(id, &subscribe_ok());
+                let late = conn.with_endpoint_mut(|ep| ep.receive_subscribe_ok(id, &subscribe_ok()));
                 assert!(
                     late.is_err(),
                     "{}: a SUBSCRIBE_OK answering a cancelled request must be refused, \
@@ -2552,7 +2552,7 @@ macro_rules! uni_control_plane_gates {
             /// cancel would be a change worth noticing here.
             #[tokio::test]
             async fn dropping_a_request_stream_leaves_the_endpoints_record() {
-                let (mut conn, peer, mut seen) = connected().await;
+                let (conn, peer, mut seen) = connected().await;
 
                 let request = conn
                     .subscribe(namespace(), TRACK_ONE.to_vec(), Vec::new())
@@ -2575,7 +2575,7 @@ macro_rules! uni_control_plane_gates {
                     $draft_label
                 );
 
-                let late = conn.endpoint_mut().receive_subscribe_ok(id, &subscribe_ok());
+                let late = conn.with_endpoint_mut(|ep| ep.receive_subscribe_ok(id, &subscribe_ok()));
                 assert!(
                     late.is_ok(),
                     "{}: a drop cannot reach the endpoint, so the request is still open \
@@ -2598,7 +2598,7 @@ macro_rules! uni_control_plane_gates {
             /// response this endpoint owed is refused afterwards.
             #[tokio::test]
             async fn a_peers_reset_records_the_cancel() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -2639,9 +2639,7 @@ macro_rules! uni_control_plane_gates {
                     $draft_label
                 );
 
-                let owed = conn
-                    .endpoint_mut()
-                    .send_response_on_stream(id, &ControlMessage::SubscribeOk(subscribe_ok()));
+                let owed = conn.with_endpoint_mut(|ep| ep.send_response_on_stream(id, &ControlMessage::SubscribeOk(subscribe_ok())));
                 assert!(
                     owed.is_err(),
                     "{}: the answer owed on a request the peer withdrew must be refused, \
@@ -2662,7 +2660,7 @@ macro_rules! uni_control_plane_gates {
             /// as long as the backpressure lasted.
             #[tokio::test]
             async fn waiting_for_the_peers_cancel_records_it() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -2702,9 +2700,7 @@ macro_rules! uni_control_plane_gates {
                     $draft_label
                 );
 
-                let owed = conn
-                    .endpoint_mut()
-                    .send_response_on_stream(id, &ControlMessage::SubscribeOk(subscribe_ok()));
+                let owed = conn.with_endpoint_mut(|ep| ep.send_response_on_stream(id, &ControlMessage::SubscribeOk(subscribe_ok())));
                 assert!(
                     owed.is_err(),
                     "{}: the answer owed on a request the peer withdrew must be refused, \
@@ -2757,7 +2753,7 @@ macro_rules! uni_control_plane_gates {
                 .expect("connect");
 
                 assert_eq!(
-                    conn.endpoint().session_state(),
+                    conn.with_endpoint(|ep| ep.session_state()),
                     SessionState::Active,
                     "{}: a data stream in front of the control stream must not \
                      stop the handshake",
@@ -3014,7 +3010,7 @@ macro_rules! uni_control_plane_gates {
 
                 let (mut conn, peer, mut seen) = connected().await;
                 let log = Arc::new(Mutex::new(Vec::new()));
-                conn.set_observer(Box::new(Recorder(log.clone())));
+                conn.set_observer(Arc::new(Recorder(log.clone())));
 
                 // The replayed handshake: SETUP out and SETUP back, both on
                 // the control stream and so both without a stream id.
@@ -3114,7 +3110,7 @@ macro_rules! uni_control_plane_gates {
             ///   same number.
             #[tokio::test]
             async fn a_peers_request_is_answered_on_the_stream_it_arrived_on() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -3257,7 +3253,7 @@ macro_rules! uni_control_plane_gates {
             /// otherwise.
             #[tokio::test]
             async fn a_stream_that_opens_no_request_closes_the_session() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -3330,7 +3326,7 @@ macro_rules! uni_control_plane_gates {
             /// than a second copy of it. Both close; they must not close alike.
             #[tokio::test]
             async fn a_peer_request_id_with_our_own_parity_closes_the_session() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -3399,7 +3395,7 @@ macro_rules! uni_control_plane_gates {
             /// closes too and closes with PROTOCOL_VIOLATION.
             #[tokio::test]
             async fn a_repeated_peer_request_id_closes_the_session() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -3642,7 +3638,7 @@ macro_rules! uni_control_plane_gates {
             /// allocator rather than for a stream routed to the wrong half.
             #[tokio::test]
             async fn a_peers_publish_carries_a_second_message_from_the_peer() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 peer_opens_request_stream(
                     &commands,
@@ -3756,7 +3752,7 @@ macro_rules! uni_control_plane_gates {
             /// to have survived it for that to decode at all.
             #[tokio::test]
             async fn a_cancelled_accept_does_not_lose_the_peers_stream() {
-                let (mut conn, peer, mut seen, commands) = connected_with_commands().await;
+                let (conn, peer, mut seen, commands) = connected_with_commands().await;
 
                 let whole = peer_subscribe_bytes(PEER_REQUEST_ID);
                 let (head, tail) = whole.split_at(whole.len() - 1);

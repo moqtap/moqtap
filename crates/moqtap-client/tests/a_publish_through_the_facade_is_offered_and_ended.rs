@@ -873,7 +873,7 @@ mod draft11 {
         common::init_crypto();
         let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
         let peer = tokio::spawn(serve(endpoint));
-        let mut conn = connect(DRAFT, addr).await;
+        let conn = connect(DRAFT, addr).await;
 
         let refused = match conn
             .publish(namespace(), b"probe".to_vec(), v(ALIAS), Forward::DontForward)

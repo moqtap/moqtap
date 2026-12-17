@@ -211,7 +211,7 @@ macro_rules! ceiling_exceeded_gates {
                     }
                 });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 

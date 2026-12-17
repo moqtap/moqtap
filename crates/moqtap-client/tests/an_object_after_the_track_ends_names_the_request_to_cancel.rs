@@ -374,7 +374,7 @@ macro_rules! cancel_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint, traffic));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )
@@ -473,7 +473,7 @@ macro_rules! cancel_gates {
                     $cancel_sec,
                 );
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::ObjectPastFinalObject),
                     "an application that missed the error should still be able to learn \
                      why the subscription ended",
@@ -484,7 +484,7 @@ macro_rules! cancel_gates {
                 // still Active is one this crate did not end.
                 tokio::time::sleep(BRIEF).await;
                 assert_eq!(
-                    conn.endpoint().session_state(),
+                    conn.with_endpoint(|ep| ep.session_state()),
                     SessionState::Active,
                     "a malformed track gives up one track, not the session",
                 );
@@ -530,7 +530,7 @@ macro_rules! cancel_gates {
                     );
 
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     None,
                     "nothing was given up, so nothing should be recorded as given up",
                 );
@@ -549,7 +549,7 @@ macro_rules! cancel_gates {
             /// whether a second object would be judged.
             #[tokio::test]
             async fn a_cancelled_request_leaves_no_track_to_name() {
-                let (mut conn, mut request, _peer) = subscribed(Traffic::PastByObject).await;
+                let (conn, mut request, _peer) = subscribed(Traffic::PastByObject).await;
 
                 tokio::time::timeout(PATIENCE, conn.recv_datagram())
                     .await

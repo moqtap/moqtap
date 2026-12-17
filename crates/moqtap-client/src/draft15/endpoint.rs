@@ -1901,6 +1901,13 @@ impl Endpoint {
         }))
     }
 
+    /// Whether `request_id` names a PUBLISH or PUBLISH_NAMESPACE the peer
+    /// sent: an offer, which is refused as uninteresting rather than absent.
+    pub(crate) fn peer_offers(&self, request_id: u64) -> bool {
+        self.inbound_publish_namespaces.contains_key(&request_id)
+            || self.publishes.contains_key(&request_id)
+    }
+
     /// Process an incoming UNSUBSCRIBE, ending a subscription this endpoint
     /// publishes and freeing the Track Alias it held.
     /// Section 9.12: "A Subscriber issues an UNSUBSCRIBE message to a Publisher

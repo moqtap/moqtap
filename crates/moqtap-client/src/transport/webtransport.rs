@@ -28,16 +28,34 @@ impl WtSendStream {
         self.0.as_mut().ok_or(TransportError::StreamClosed)?.write_all(buf).await.map_err(write_err)
     }
 
+    /// [`SendStream::poll_write`](super::SendStream::poll_write) on the quinn
+    /// stream underneath, so a `STOP_SENDING` code stays typed.
+    pub fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, TransportError>> {
+        let Some(stream) = self.0.as_mut() else {
+            return std::task::Poll::Ready(Err(TransportError::StreamClosed));
+        };
+        std::pin::Pin::new(stream.quic_stream_mut())
+            .poll_write(cx, buf)
+            .map_err(TransportError::from)
+    }
+
     /// Finish the stream (send FIN).
     ///
-    /// Takes ownership of the inner stream and spawns an async task
-    /// to complete the finish handshake, since `wtransport` 0.7's
-    /// `finish()` is async but our trait is sync.
+    /// The FIN is queued at once. Inside a runtime a task then waits for the
+    /// peer to acknowledge it; outside one the stream is dropped, and quinn
+    /// still delivers the FIN.
     pub fn finish(&mut self) -> Result<(), TransportError> {
         if let Some(mut stream) = self.0.take() {
-            tokio::spawn(async move {
-                let _ = stream.finish().await;
-            });
+            let _ = stream.quic_stream_mut().finish();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = stream.finish().await;
+                });
+            }
         }
         Ok(())
     }
@@ -230,6 +248,7 @@ fn code_in_display(rendered: &str) -> Option<u64> {
 }
 
 /// WebTransport transport wrapping a `wtransport::Connection`.
+#[derive(Clone)]
 pub struct WebTransportTransport(wtransport::Connection);
 
 impl WebTransportTransport {

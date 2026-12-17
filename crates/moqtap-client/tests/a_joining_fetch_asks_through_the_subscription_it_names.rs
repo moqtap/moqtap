@@ -485,7 +485,7 @@ macro_rules! absolute_gate {
 
         #[tokio::test]
         async fn an_absolute_join_has_no_fetch_type_on_this_draft() {
-            let (mut conn, peer) = idle_session().await;
+            let (conn, peer) = idle_session().await;
             let err = refusal(
                 tokio::time::timeout(
                     PATIENCE,
@@ -555,7 +555,7 @@ macro_rules! control_stream_gate {
                 let asked: Vec<JoiningStart> = forms!($forms);
                 let peer = tokio::spawn(serve(endpoint, asked.len()));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config()),
                 )
@@ -668,7 +668,7 @@ macro_rules! request_stream_gate {
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config()),
                 )
@@ -768,7 +768,7 @@ macro_rules! no_joining_gate {
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config()),
                 )

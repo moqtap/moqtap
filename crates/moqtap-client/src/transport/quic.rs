@@ -8,6 +8,7 @@ use bytes::Bytes;
 use super::{RecvStream, SendStream, TransportError};
 
 /// QUIC transport wrapping a `quinn::Connection`.
+#[derive(Clone)]
 pub struct QuicTransport {
     conn: quinn::Connection,
 }

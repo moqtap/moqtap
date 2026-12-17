@@ -203,7 +203,7 @@ macro_rules! subscribe_tracks_gate {
                 common::init_crypto();
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint));
-                let mut conn = connect(DRAFT, addr).await;
+                let conn = connect(DRAFT, addr).await;
 
                 let mut handle = tokio::time::timeout(
                     PATIENCE,
@@ -288,7 +288,7 @@ mod draft17 {
         common::init_crypto();
         let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
         let peer = tokio::spawn(serve(endpoint));
-        let mut conn = connect(DRAFT, addr).await;
+        let conn = connect(DRAFT, addr).await;
 
         let refused = match conn.subscribe_tracks(prefix(), Forward::DontForward).await {
             Ok(_) => panic!("draft-17 has no SUBSCRIBE_TRACKS, and the facade sent one"),

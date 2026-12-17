@@ -5,14 +5,29 @@ All notable changes to moqtap-client will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.17.0] - 2026-12-17
 
 ### Changed
 
 - **Breaking.** On drafts 08-11, `send_subscribe_done(id, status_code, reason_phrase)` and `Connection::subscribe_done` become `send_subscribe_done(id, status_code, stream_count, reason_phrase)`; on draft-14, `send_publish_done` and `Connection::publish_done` gain the same `stream_count`. On draft-07, `send_subscribe_done` and `Connection::subscribe_done` take a `final_location: Option<Location>` in that place. The other drafts and `AnyConnection::publish_done` are unchanged.
 - **Breaking.** On drafts 07-14, `send_subscribe_ok(…, group_order, parameters)` and `Connection::subscribe_ok` become `send_subscribe_ok(…, group_order, largest_location, parameters)`, with `largest_location: Option<Location>`; on drafts 13-14, `send_track_status_ok` and `Connection::track_status_ok` gain the same argument. `AnyConnection::accept_subscribe(request, track_alias)` becomes `accept_subscribe(request, track_alias, largest_location)` on every draft.
+- **Breaking.** Every draft's `Connection` and `AnyConnection` take `&self` where they took `&mut self`, and are `Send + Sync`. One task can read the control stream while others accept streams or send requests. Stream types still take `&mut self`.
+- **Breaking.** `endpoint()` and `endpoint_mut()` become `with_endpoint` and `with_endpoint_mut`, which run a closure on the endpoint. A message the closure builds is not sent. `set_observer` takes an `Arc` where it took a `Box`.
+- **Breaking.** Every draft's `ConnectionError` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm. It gains `Poisoned`, for a session ended by a panic while the endpoint was held, and `ControlReadInProgress`, for a second control read while one is pending. The existing variants are unchanged.
+- **Breaking.** `AnyConnection::recv_and_dispatch` returns the message it dispatched (`AnyControlMessage`) where it returned `()`.
+- **Breaking.** An accept no longer fails on a stream of another kind: the stream waits for the accept of its own kind, so a caller that runs only one kind of accept stalls if the peer sends only the other kind.
+- Control messages are queued and written by the next call that flushes: any read or accept, or `flush_control`. `withdraw_for_*` return once their UNSUBSCRIBE or FETCH_CANCEL is queued.
+- A sent frame reaches the observer before its first byte is written. Calling `close()` from inside `with_endpoint`, or from an observer's report of a sent frame, panics.
+- `recv_control` no longer emits `Draining` for a GOAWAY. `recv_and_dispatch` still does.
+- A request-stream write (drafts 17-23) or namespace-stream write (draft-16) dropped before it completes resets the stream.
+
+### Added
+
+- Sharing a connection across tasks: queued control writes (`queue`, `queue_request`, `flush_control`), several request streams read at once on drafts 17-23 (`accept_request_pair`, `read_request`), and `refuse` and `grant_requests` on `AnyConnection`. `TransportError` is `Clone` and `SendStream::poll_write` is public.
 
 ### Fixed
+
+- A client could not read control messages while it accepted data streams.
 
 - Drafts 11-13: a server's SETUP carrying PATH was refused, but the session closed with code 0. It now closes with INVALID_PATH (0x8).
 - Drafts 07-11 and 14: SUBSCRIBE_DONE and PUBLISH_DONE wrote Stream Count 0 (ContentExists 0 on draft-07), including through `AnyConnection::publish_done` on draft-14. They now write what the caller passes.

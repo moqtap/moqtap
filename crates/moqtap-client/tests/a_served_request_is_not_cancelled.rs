@@ -192,7 +192,7 @@ macro_rules! gate {
                 common::init_crypto();
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(ask(endpoint));
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
                 )
@@ -249,7 +249,7 @@ macro_rules! gate {
                 common::init_crypto();
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(accept(endpoint));
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
                 )

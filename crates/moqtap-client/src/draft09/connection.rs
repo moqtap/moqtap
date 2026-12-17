@@ -1,14 +1,18 @@
-use std::collections::VecDeque;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::task::Poll;
 
 use bytes::{Buf, Bytes, BytesMut};
 
+use crate::control::{ControlEndpoint, ControlPlane, PlaneError};
 use crate::draft09::endpoint::{Endpoint, EndpointError, Role};
 use crate::draft09::event::{ClientEvent, Direction, FetchObject, StreamKind, SubgroupObject};
 use crate::draft09::observer::ConnectionObserver;
 use crate::draft09::session::setup;
 use crate::forwarding_preference::ObjectForwardingPreference;
+use crate::park::{self, Kind, Park, Parked};
 use crate::track_locations::{EndOfTrackForm, ObjectLocation, ObjectRole, TrackObjects};
 use crate::transport::{RecvStream, SendStream, Transport, TransportError};
 use moqtap_codec::dispatch::{
@@ -27,6 +31,7 @@ pub const MOQT_ALPN: &[u8] = b"moq-00";
 
 /// Errors from the draft-09 connection layer.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConnectionError {
     /// Endpoint state machine error.
     #[error("endpoint error: {0}")]
@@ -97,6 +102,28 @@ pub enum ConnectionError {
         "a control message decoded for draft-09 did not narrow to draft-09: a defect in this build, and evidence about nothing the peer did"
     )]
     ControlMessageNarrowing,
+    /// A closure run on the endpoint, or an observer reporting a sent frame,
+    /// panicked, and the session was closed with INTERNAL_ERROR. Every later
+    /// call that can fail returns this.
+    #[error("a panic inside the connection closed the session")]
+    Poisoned,
+    /// Another control read is in progress on this connection.
+    ///
+    /// One read at a time: two `recv_*` calls polled together on one
+    /// connection, as two arms of one `select!`, always meet this.
+    #[error("another control read is in progress on this connection")]
+    ControlReadInProgress,
+}
+
+impl From<PlaneError> for ConnectionError {
+    fn from(e: PlaneError) -> Self {
+        match e {
+            PlaneError::Poisoned => ConnectionError::Poisoned,
+            PlaneError::ControlReadInProgress => ConnectionError::ControlReadInProgress,
+            PlaneError::NoControlStream => ConnectionError::NoControlStream,
+            PlaneError::Transport(e) => ConnectionError::Transport(e),
+        }
+    }
 }
 
 impl From<crate::transport::DialError> for ConnectionError {
@@ -746,25 +773,19 @@ impl FramedRecvStream {
 }
 
 /// A live draft-09 MoQT connection over QUIC or WebTransport.
+///
+/// Every method takes `&self`, and the connection is `Send + Sync`: share it
+/// with an `Arc` and read control, accept data and make requests from as
+/// many tasks as you like. Nothing reads the wire unless a method is called.
 pub struct Connection {
     transport: Transport,
-    endpoint: Endpoint,
-    control_send: Option<FramedSendStream>,
-    control_recv: Option<FramedRecvStream>,
-    observer: Option<Box<dyn ConnectionObserver>>,
-    /// Setup events buffered during `connect()` and replayed when an
-    /// observer attaches via `set_observer` — without this, an observer
-    /// attached after `connect` returns would never see the handshake.
-    pending_events: Vec<ClientEvent>,
+    /// The endpoint, the control stream and the observer.
+    control: Arc<ControlPlane<Endpoint>>,
     /// Tells the [`IncomingDataStream`]s this connection accepted from another's.
     id: usize,
-    /// Fetch streams handed to
-    /// [`set_aside_fetch_stream`](Connection::set_aside_fetch_stream), with
-    /// their arrival stamps, in arrival order. The lock is only held for an
-    /// insert or a pop.
-    deferred_fetch: Mutex<VecDeque<(usize, FramedRecvStream)>>,
-    /// The arrival stamp the next stream
-    /// [`accept_data_stream`](Connection::accept_data_stream) takes gets.
+    /// Unidirectional streams taken off the transport and not yet handed out.
+    park: Park<FramedRecvStream>,
+    /// The arrival stamp the next stream taken off the transport gets.
     arrivals: AtomicUsize,
     /// The server's half of the setup handshake, kept whole.
     ///
@@ -871,6 +892,7 @@ impl Connection {
         versions: Option<Vec<VarInt>>,
         observer: Option<Box<dyn ConnectionObserver>>,
     ) -> Result<Self, ConnectionError> {
+        let observer: Option<Arc<dyn ConnectionObserver>> = observer.map(Arc::from);
         // PATH is for native QUIC only, and the transport is known here and
         // nowhere further in. Refusing before dialling means a session that
         // the server would close on sight is never opened.
@@ -881,8 +903,7 @@ impl Connection {
         .map_err(EndpointError::from)?;
 
         // Open bidirectional control stream
-        let (send, recv) = transport.open_bi().await?;
-        let mut control_send = FramedSendStream::new(send);
+        let (mut control_send, recv) = transport.open_bi().await?;
         let mut control_recv = FramedRecvStream::new(recv);
 
         // Perform setup handshake
@@ -893,7 +914,9 @@ impl Connection {
             config.setup_parameters.clone(),
         )?;
         let any_setup = AnyControlMessage::Draft09(setup_msg);
-        let raw_setup = control_send.write_control(&any_setup).await?;
+        let mut raw_setup = Vec::new();
+        any_setup.encode(&mut raw_setup)?;
+        control_send.write_all(&raw_setup).await?;
         // Reported as written, so a peer that never answers still leaves it
         // observed.
         if let Some(obs) = &observer {
@@ -971,15 +994,20 @@ impl Connection {
             }
         }
 
-        Ok(Self {
-            transport,
+        let control = Arc::new(ControlPlane::new(
             endpoint,
-            control_send: Some(control_send),
-            control_recv: Some(control_recv),
+            control_send,
+            control_recv,
+            (),
+            transport.clone_handle(),
             observer,
             pending_events,
+        ));
+        Ok(Self {
+            transport,
+            control,
             id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
-            deferred_fetch: Mutex::new(VecDeque::new()),
+            park: Park::default(),
             arrivals: AtomicUsize::new(0),
             server_setup,
             server_setup_raw: raw_server_setup,
@@ -1044,20 +1072,23 @@ impl Connection {
 
     // ── Observer ───────────────────────────────────────────────
 
-    /// Attach an observer. Buffered handshake events from `connect()` are
-    /// flushed in arrival order before this returns.
-    pub fn set_observer(&mut self, observer: Box<dyn ConnectionObserver>) {
-        self.observer = Some(observer);
-        for event in self.pending_events.drain(..) {
-            if let Some(ref obs) = self.observer {
-                obs.on_event_owned(event);
-            }
-        }
+    /// Attach an observer, replacing any attached before. Handshake events
+    /// from `connect()` are replayed to the first observer attached, in
+    /// arrival order, before this returns.
+    ///
+    /// Every report but one is made with no lock of this connection's held,
+    /// so the observer may call [`Self::clear_observer`] or
+    /// [`Self::with_endpoint`]. The exception is a sent frame: it is reported
+    /// under the control writer's lock, just before its first byte is offered
+    /// to the transport, so that callback must not flush the control stream
+    /// or close the connection.
+    pub fn set_observer(&self, observer: Arc<dyn ConnectionObserver>) {
+        self.control.set_observer(observer);
     }
 
     /// Remove the observer.
-    pub fn clear_observer(&mut self) {
-        self.observer = None;
+    pub fn clear_observer(&self) {
+        self.control.clear_observer();
     }
 
     /// How the QUIC connection was closed, once it has been. See
@@ -1074,19 +1105,7 @@ impl Connection {
 
     /// Emit an event to the observer, if one is attached.
     fn emit(&self, event: ClientEvent) {
-        if let Some(ref obs) = self.observer {
-            obs.on_event_owned(event);
-        }
-    }
-
-    /// Report a received frame this endpoint refused, when an observer is
-    /// attached and the refusal is the peer's: see [`Self::refused_event`].
-    fn emit_refused(&self, err: &ConnectionError, raw: Option<Vec<u8>>) {
-        if self.observer.is_some() {
-            if let Some(event) = Self::refused_event(err, raw) {
-                self.emit(event);
-            }
-        }
+        self.control.emit(event);
     }
 
     /// The [`ClientEvent::ControlMessageRefused`] for `raw`, when `err` refuses
@@ -1129,74 +1148,70 @@ impl Connection {
     // ── Control message I/O ─────────────────────────────────
 
     /// Send a control message on the control stream.
-    pub async fn send_control(&mut self, msg: &ControlMessage) -> Result<(), ConnectionError> {
-        let any = AnyControlMessage::Draft09(msg.clone());
-        let send = self.control_send.as_mut().ok_or(ConnectionError::NoControlStream)?;
-        let raw = send.write_control(&any).await?;
-        self.emit(ClientEvent::ControlMessage {
-            direction: Direction::Send,
-            message: any,
-            raw: Some(raw),
-        });
-        Ok(())
+    ///
+    /// The message is queued at once, behind any queued before it, and this
+    /// waits until it has been written. Dropped before then, the message
+    /// stays queued and the next call that flushes writes it.
+    pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), ConnectionError> {
+        let seq = self.control.push(msg.clone())?;
+        self.control.flushed(seq).await
     }
 
-    /// Read the next control message from the control stream.
-    pub async fn recv_control(&mut self) -> Result<ControlMessage, ConnectionError> {
-        self.recv_control_raw().await.map(|(msg, _)| msg)
-    }
-
-    /// [`Self::recv_control`], keeping the frame's wire bytes when an observer
-    /// is attached.
-    async fn recv_control_raw(
-        &mut self,
-    ) -> Result<(ControlMessage, Option<Vec<u8>>), ConnectionError> {
-        let recv = self.control_recv.as_mut().ok_or(ConnectionError::NoControlStream)?;
-        let capture_raw = self.observer.is_some();
-        let (any, raw) = match recv.read_control(capture_raw).await {
-            Ok(v) => v,
-            Err(e) => {
-                let raw = recv.take_refused();
-                let err = self.close_for_codec(e);
-                self.emit_refused(&err, raw);
-                return Err(err);
-            }
-        };
-        if capture_raw {
-            self.emit(ClientEvent::ControlMessage {
-                direction: Direction::Receive,
-                message: any.clone(),
-                raw: raw.clone(),
-            });
-        }
-        match any {
-            AnyControlMessage::Draft09(msg) => Ok((msg, raw)),
-            // `AnyControlMessage` carries one variant per enabled draft feature. With draft 09 the
-            // only one enabled the arm above is exhaustive and this rejection arm unreachable.
-            // Compiled in every configuration with the lint allowed, rather than gated on a `cfg`
-            // naming the other drafts: such a list has to be edited in every draft
-            // module whenever a draft is added, and a copy that omits one leaves this match
-            // non-exhaustive.
-            #[allow(unreachable_patterns)]
-            _ => Err(ConnectionError::ControlMessageNarrowing),
-        }
+    /// Read the next control message from the control stream, without
+    /// dispatching it to the endpoint.
+    ///
+    /// One control read at a time: a second one started while this is
+    /// pending fails with [`ConnectionError::ControlReadInProgress`]. Dropped
+    /// mid-frame, it loses nothing: the next read returns the whole frame.
+    /// Queued control messages are written while it waits.
+    pub async fn recv_control(&self) -> Result<ControlMessage, ConnectionError> {
+        self.control.read_undispatched().await
     }
 
     /// Read and dispatch the next incoming control message through the endpoint
     /// state machine. Returns the decoded message for inspection.
-    pub async fn recv_and_dispatch(&mut self) -> Result<ControlMessage, ConnectionError> {
-        let (msg, raw) = self.recv_control_raw().await?;
-        if let Err(e) = self.endpoint.receive_message(msg.clone()) {
-            let err = self.close_if_session_fatal(e);
-            self.emit_refused(&err, raw);
-            return Err(err);
-        }
+    ///
+    /// One control read at a time, cancel-safe and writing queued messages
+    /// while it waits, as [`Self::recv_control`].
+    pub async fn recv_and_dispatch(&self) -> Result<ControlMessage, ConnectionError> {
+        self.control.read(|ep, msg| ep.receive_message(msg.clone())).await.map(|(msg, ())| msg)
+    }
 
-        if let ControlMessage::GoAway(ref ga) = msg {
-            self.emit(ClientEvent::Draining { new_session_uri: ga.new_session_uri.clone() });
-        }
+    /// Run an endpoint call that builds a request and queue its message, in
+    /// one step, without waiting for the write.
+    ///
+    /// The caller holds what `f` returns, a Request ID for instance, before
+    /// anything awaits. The message is written by the next call that flushes:
+    /// [`Self::flush_control`], a request, a control read, or an accept.
+    pub fn queue_request<T>(
+        &self,
+        f: impl FnOnce(&mut Endpoint) -> Result<(T, ControlMessage), EndpointError>,
+    ) -> Result<T, ConnectionError> {
+        self.control.request(f).map(|(value, _)| value)
+    }
 
-        Ok(msg)
+    /// [`Self::queue_request`] for an endpoint call that returns only the
+    /// message, as [`Endpoint::send_subscribe_ok`] and [`Endpoint::unsubscribe`] do.
+    pub fn queue<F>(&self, f: F) -> Result<(), ConnectionError>
+    where
+        F: FnOnce(&mut Endpoint) -> Result<ControlMessage, EndpointError>,
+    {
+        self.control.answer(f).map(|_| ())
+    }
+
+    /// Wait until every control message queued before this call has been
+    /// written.
+    pub async fn flush_control(&self) -> Result<(), ConnectionError> {
+        self.control.flushed_all().await
+    }
+
+    /// Raise the peer's request ceiling to `ceiling` with MAX_SUBSCRIBE_ID.
+    ///
+    /// The endpoint refuses a ceiling that does not increase, and nothing is
+    /// written when it does.
+    pub async fn grant_requests(&self, ceiling: VarInt) -> Result<(), ConnectionError> {
+        let seq = self.control.answer(|ep| ep.send_max_subscribe_id(ceiling))?;
+        self.control.flushed(seq).await
     }
 
     // ── Subscribe flow ──────────────────────────────────────
@@ -1210,13 +1225,13 @@ impl Connection {
     /// caller, and why picking one here stays correct alongside a caller that
     /// picks its own.
     pub fn next_free_track_alias(&self) -> VarInt {
-        self.endpoint.next_free_track_alias()
+        self.control.with_recovered(|ep| ep.next_free_track_alias())
     }
 
     /// Send a SUBSCRIBE and return the allocated subscribe ID.
     #[allow(clippy::too_many_arguments)]
     pub async fn subscribe(
-        &mut self,
+        &self,
         track_alias: VarInt,
         track_namespace: TrackNamespace,
         track_name: Vec<u8>,
@@ -1224,15 +1239,17 @@ impl Connection {
         group_order: GroupOrder,
         filter_type: FilterType,
     ) -> Result<VarInt, ConnectionError> {
-        let (sub_id, msg) = self.endpoint.subscribe(
-            track_alias,
-            track_namespace,
-            track_name,
-            subscriber_priority,
-            group_order,
-            filter_type,
-        )?;
-        self.send_control(&msg).await?;
+        let (sub_id, seq) = self.control.request(|ep| {
+            ep.subscribe(
+                track_alias,
+                track_namespace,
+                track_name,
+                subscriber_priority,
+                group_order,
+                filter_type,
+            )
+        })?;
+        self.control.flushed(seq).await?;
         Ok(sub_id)
     }
 
@@ -1242,7 +1259,7 @@ impl Connection {
     /// filter whose fields it does not carry.
     #[allow(clippy::too_many_arguments)]
     pub async fn subscribe_range(
-        &mut self,
+        &self,
         track_alias: VarInt,
         track_namespace: TrackNamespace,
         track_name: Vec<u8>,
@@ -1251,23 +1268,25 @@ impl Connection {
         start_location: Location,
         end_group: Option<VarInt>,
     ) -> Result<VarInt, ConnectionError> {
-        let (sub_id, msg) = self.endpoint.subscribe_range(
-            track_alias,
-            track_namespace,
-            track_name,
-            subscriber_priority,
-            group_order,
-            start_location,
-            end_group,
-        )?;
-        self.send_control(&msg).await?;
+        let (sub_id, seq) = self.control.request(|ep| {
+            ep.subscribe_range(
+                track_alias,
+                track_namespace,
+                track_name,
+                subscriber_priority,
+                group_order,
+                start_location,
+                end_group,
+            )
+        })?;
+        self.control.flushed(seq).await?;
         Ok(sub_id)
     }
 
     /// Send an UNSUBSCRIBE for the given subscribe ID.
-    pub async fn unsubscribe(&mut self, subscribe_id: VarInt) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.unsubscribe(subscribe_id)?;
-        self.send_control(&msg).await
+    pub async fn unsubscribe(&self, subscribe_id: VarInt) -> Result<(), ConnectionError> {
+        let seq = self.control.answer(|ep| ep.unsubscribe(subscribe_id))?;
+        self.control.flushed(seq).await
     }
 
     /// Accept a subscription the peer opened, sending SUBSCRIBE_OK.
@@ -1275,21 +1294,17 @@ impl Connection {
     /// `largest_location` is the largest object published on the track, and
     /// `None` when none has been.
     pub async fn subscribe_ok(
-        &mut self,
+        &self,
         subscribe_id: VarInt,
         expires: VarInt,
         group_order: GroupOrder,
         largest_location: Option<Location>,
         parameters: Vec<KeyValuePair>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_subscribe_ok(
-            subscribe_id,
-            expires,
-            group_order,
-            largest_location,
-            parameters,
-        )?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| {
+            ep.send_subscribe_ok(subscribe_id, expires, group_order, largest_location, parameters)
+        })?;
+        self.control.flushed(seq).await
     }
 
     /// Reject a subscription the peer opened, sending SUBSCRIBE_ERROR.
@@ -1298,36 +1313,30 @@ impl Connection {
     /// Alias' code it is the alias the peer should try again with, and under
     /// any other code it is ignored.
     pub async fn subscribe_error(
-        &mut self,
+        &self,
         subscribe_id: VarInt,
         error_code: VarInt,
         reason_phrase: Vec<u8>,
         track_alias: VarInt,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_subscribe_error(
-            subscribe_id,
-            error_code,
-            reason_phrase,
-            track_alias,
-        )?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| {
+            ep.send_subscribe_error(subscribe_id, error_code, reason_phrase, track_alias)
+        })?;
+        self.control.flushed(seq).await
     }
 
     /// End a subscription this endpoint accepted, sending SUBSCRIBE_DONE.
     pub async fn subscribe_done(
-        &mut self,
+        &self,
         subscribe_id: VarInt,
         status_code: VarInt,
         stream_count: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_subscribe_done(
-            subscribe_id,
-            status_code,
-            stream_count,
-            reason_phrase,
-        )?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| {
+            ep.send_subscribe_done(subscribe_id, status_code, stream_count, reason_phrase)
+        })?;
+        self.control.flushed(seq).await
     }
 
     // ── Fetch flow ──────────────────────────────────────────
@@ -1335,7 +1344,7 @@ impl Connection {
     /// Send a FETCH and return the allocated subscribe ID.
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch(
-        &mut self,
+        &self,
         track_namespace: TrackNamespace,
         track_name: Vec<u8>,
         subscriber_priority: u8,
@@ -1345,17 +1354,19 @@ impl Connection {
         end_group: VarInt,
         end_object: VarInt,
     ) -> Result<VarInt, ConnectionError> {
-        let (sub_id, msg) = self.endpoint.fetch(
-            track_namespace,
-            track_name,
-            subscriber_priority,
-            group_order,
-            start_group,
-            start_object,
-            end_group,
-            end_object,
-        )?;
-        self.send_control(&msg).await?;
+        let (sub_id, seq) = self.control.request(|ep| {
+            ep.fetch(
+                track_namespace,
+                track_name,
+                subscriber_priority,
+                group_order,
+                start_group,
+                start_object,
+                end_group,
+                end_object,
+            )
+        })?;
+        self.control.flushed(seq).await?;
         Ok(sub_id)
     }
 
@@ -1371,26 +1382,28 @@ impl Connection {
     /// nothing here for a caller to choose between and nothing to choose
     /// wrongly.
     pub async fn joining_fetch(
-        &mut self,
+        &self,
         subscriber_priority: u8,
         group_order: GroupOrder,
         joining_subscribe_id: VarInt,
         preceding_group_offset: VarInt,
     ) -> Result<VarInt, ConnectionError> {
-        let (sub_id, msg) = self.endpoint.joining_fetch(
-            subscriber_priority,
-            group_order,
-            joining_subscribe_id,
-            preceding_group_offset,
-        )?;
-        self.send_control(&msg).await?;
+        let (sub_id, seq) = self.control.request(|ep| {
+            ep.joining_fetch(
+                subscriber_priority,
+                group_order,
+                joining_subscribe_id,
+                preceding_group_offset,
+            )
+        })?;
+        self.control.flushed(seq).await?;
         Ok(sub_id)
     }
 
     /// Send a FETCH_CANCEL for the given subscribe ID.
-    pub async fn fetch_cancel(&mut self, subscribe_id: VarInt) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.fetch_cancel(subscribe_id)?;
-        self.send_control(&msg).await
+    pub async fn fetch_cancel(&self, subscribe_id: VarInt) -> Result<(), ConnectionError> {
+        let seq = self.control.answer(|ep| ep.fetch_cancel(subscribe_id))?;
+        self.control.flushed(seq).await
     }
 
     /// Accept a fetch the peer opened, sending FETCH_OK.
@@ -1399,7 +1412,7 @@ impl Connection {
     /// cannot join and refuses a second answer to one FETCH, so nothing is
     /// written on the wire when it does either.
     pub async fn fetch_ok(
-        &mut self,
+        &self,
         subscribe_id: VarInt,
         group_order: GroupOrder,
         end_of_track: u8,
@@ -1407,15 +1420,17 @@ impl Connection {
         largest_object_id: VarInt,
         parameters: Vec<KeyValuePair>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_fetch_ok(
-            subscribe_id,
-            group_order,
-            end_of_track,
-            largest_group_id,
-            largest_object_id,
-            parameters,
-        )?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| {
+            ep.send_fetch_ok(
+                subscribe_id,
+                group_order,
+                end_of_track,
+                largest_group_id,
+                largest_object_id,
+                parameters,
+            )
+        })?;
+        self.control.flushed(seq).await
     }
 
     /// Refuse a fetch the peer opened, sending FETCH_ERROR.
@@ -1423,24 +1438,26 @@ impl Connection {
     /// The endpoint refuses a second answer to one FETCH, so nothing is
     /// written on the wire when it does.
     pub async fn fetch_error(
-        &mut self,
+        &self,
         subscribe_id: VarInt,
         error_code: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_fetch_error(subscribe_id, error_code, reason_phrase)?;
-        self.send_control(&msg).await
+        let seq = self
+            .control
+            .answer(|ep| ep.send_fetch_error(subscribe_id, error_code, reason_phrase))?;
+        self.control.flushed(seq).await
     }
 
     // ── Namespace flows ─────────────────────────────────────
 
     /// Send a SUBSCRIBE_ANNOUNCES.
     pub async fn subscribe_announces(
-        &mut self,
+        &self,
         track_namespace_prefix: TrackNamespace,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.subscribe_announces(track_namespace_prefix)?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| ep.subscribe_announces(track_namespace_prefix))?;
+        self.control.flushed(seq).await
     }
 
     /// Accept a namespace subscription the peer made, sending SUBSCRIBE_ANNOUNCES_OK.
@@ -1448,11 +1465,12 @@ impl Connection {
     /// The endpoint refuses a second answer to one SUBSCRIBE_ANNOUNCES, so nothing is
     /// written on the wire when it does.
     pub async fn subscribe_announces_ok(
-        &mut self,
+        &self,
         track_namespace_prefix: TrackNamespace,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_subscribe_announces_ok(track_namespace_prefix)?;
-        self.send_control(&msg).await
+        let seq =
+            self.control.answer(|ep| ep.send_subscribe_announces_ok(track_namespace_prefix))?;
+        self.control.flushed(seq).await
     }
 
     /// Refuse a namespace subscription the peer made, sending SUBSCRIBE_ANNOUNCES_ERROR.
@@ -1460,35 +1478,27 @@ impl Connection {
     /// The other half of the same sentence: one answer, and this is the other
     /// one it can be.
     pub async fn subscribe_announces_error(
-        &mut self,
+        &self,
         track_namespace_prefix: TrackNamespace,
         error_code: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_subscribe_announces_error(
-            track_namespace_prefix,
-            error_code,
-            reason_phrase,
-        )?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| {
+            ep.send_subscribe_announces_error(track_namespace_prefix, error_code, reason_phrase)
+        })?;
+        self.control.flushed(seq).await
     }
 
     /// Send an ANNOUNCE.
-    pub async fn announce(
-        &mut self,
-        track_namespace: TrackNamespace,
-    ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.announce(track_namespace)?;
-        self.send_control(&msg).await
+    pub async fn announce(&self, track_namespace: TrackNamespace) -> Result<(), ConnectionError> {
+        let seq = self.control.answer(|ep| ep.announce(track_namespace))?;
+        self.control.flushed(seq).await
     }
 
     /// Send an UNANNOUNCE.
-    pub async fn unannounce(
-        &mut self,
-        track_namespace: TrackNamespace,
-    ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.unannounce(track_namespace)?;
-        self.send_control(&msg).await
+    pub async fn unannounce(&self, track_namespace: TrackNamespace) -> Result<(), ConnectionError> {
+        let seq = self.control.answer(|ep| ep.unannounce(track_namespace))?;
+        self.control.flushed(seq).await
     }
 
     /// Accept an announcement the peer made, sending ANNOUNCE_OK.
@@ -1496,11 +1506,11 @@ impl Connection {
     /// The endpoint refuses a second answer to one ANNOUNCE, so nothing is
     /// written on the wire when it does.
     pub async fn announce_ok(
-        &mut self,
+        &self,
         track_namespace: TrackNamespace,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_announce_ok(track_namespace)?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| ep.send_announce_ok(track_namespace))?;
+        self.control.flushed(seq).await
     }
 
     /// Refuse an announcement the peer made, sending ANNOUNCE_ERROR.
@@ -1508,13 +1518,15 @@ impl Connection {
     /// The other half of the same sentence: one answer, and this is the other
     /// one it can be.
     pub async fn announce_error(
-        &mut self,
+        &self,
         track_namespace: TrackNamespace,
         error_code: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_announce_error(track_namespace, error_code, reason_phrase)?;
-        self.send_control(&msg).await
+        let seq = self
+            .control
+            .answer(|ep| ep.send_announce_error(track_namespace, error_code, reason_phrase))?;
+        self.control.flushed(seq).await
     }
 
     /// Revoke an acceptance, sending ANNOUNCE_CANCEL.
@@ -1522,24 +1534,26 @@ impl Connection {
     /// The endpoint refuses one for an announcement it never accepted, so
     /// nothing is written on the wire when it does.
     pub async fn announce_cancel(
-        &mut self,
+        &self,
         track_namespace: TrackNamespace,
         error_code: VarInt,
         reason_phrase: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.announce_cancel(track_namespace, error_code, reason_phrase)?;
-        self.send_control(&msg).await
+        let seq = self
+            .control
+            .answer(|ep| ep.announce_cancel(track_namespace, error_code, reason_phrase))?;
+        self.control.flushed(seq).await
     }
     // ── Track Status flow ────────────────────────────────────
 
     /// Send a TRACK_STATUS_REQUEST.
     pub async fn track_status_request(
-        &mut self,
+        &self,
         track_namespace: TrackNamespace,
         track_name: Vec<u8>,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.track_status_request(track_namespace, track_name)?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| ep.track_status_request(track_namespace, track_name))?;
+        self.control.flushed(seq).await
     }
 
     /// Answer a TRACK_STATUS_REQUEST the peer sent, sending TRACK_STATUS.
@@ -1547,21 +1561,23 @@ impl Connection {
     /// The endpoint refuses a second answer to one request, so nothing is
     /// written on the wire when it does.
     pub async fn track_status(
-        &mut self,
+        &self,
         track_namespace: TrackNamespace,
         track_name: Vec<u8>,
         status_code: VarInt,
         last_group_id: VarInt,
         last_object_id: VarInt,
     ) -> Result<(), ConnectionError> {
-        let msg = self.endpoint.send_track_status(
-            track_namespace,
-            track_name,
-            status_code,
-            last_group_id,
-            last_object_id,
-        )?;
-        self.send_control(&msg).await
+        let seq = self.control.answer(|ep| {
+            ep.send_track_status(
+                track_namespace,
+                track_name,
+                status_code,
+                last_group_id,
+                last_object_id,
+            )
+        })?;
+        self.control.flushed(seq).await
     }
 
     // ── Data streams ────────────────────────────────────────
@@ -1577,14 +1593,22 @@ impl Connection {
         // Before the stream is opened: the Original Publisher is who the rule
         // binds, so a header that would mix this track's framing is refused
         // here rather than written and answered by the peer.
-        self.endpoint.note_object_forwarding_preference(
-            header.track_alias(),
-            ObjectForwardingPreference::Subgroup,
-        )?;
-        let send = self.transport.open_uni().await?;
-        let mut framed = FramedSendStream::data(send);
+        self.control.with(|ep| {
+            ep.note_object_forwarding_preference(
+                header.track_alias(),
+                ObjectForwardingPreference::Subgroup,
+            )
+        })??;
+        let framed = self
+            .control
+            .driving(async {
+                let send = self.transport.open_uni().await?;
+                let mut framed = FramedSendStream::data(send);
+                framed.write_subgroup_header(header).await?;
+                Ok::<_, ConnectionError>(framed)
+            })
+            .await?;
         let sid = framed.stream_id();
-        framed.write_subgroup_header(header).await?;
         self.emit(ClientEvent::StreamOpened {
             direction: Direction::Send,
             stream_kind: StreamKind::Subgroup,
@@ -1617,10 +1641,16 @@ impl Connection {
         &self,
         header: &AnyFetchHeader,
     ) -> Result<FramedSendStream, ConnectionError> {
-        let send = self.transport.open_uni().await?;
-        let mut framed = FramedSendStream::data(send);
+        let framed = self
+            .control
+            .driving(async {
+                let send = self.transport.open_uni().await?;
+                let mut framed = FramedSendStream::data(send);
+                framed.write_fetch_header(header).await?;
+                Ok::<_, ConnectionError>(framed)
+            })
+            .await?;
         let sid = framed.stream_id();
-        framed.write_fetch_header(header).await?;
         self.emit(ClientEvent::StreamOpened {
             direction: Direction::Send,
             stream_kind: StreamKind::Fetch,
@@ -1640,15 +1670,41 @@ impl Connection {
     /// [`FramedRecvStream::read_fetch_object`].
     ///
     /// Streams given to [`set_aside_fetch_stream`](Self::set_aside_fetch_stream)
-    /// come first, in arrival order.
+    /// or put back by another accept come first, earliest arrival first. A
+    /// stream that is not a FETCH_HEADER stream is set aside for the other
+    /// accepts, and this waits for the next one. Such a stream stays parked
+    /// until another accept takes it, so a caller that runs only this accept
+    /// never sees it, and this one stalls while the peer sends only those.
+    ///
+    /// Cancel-safe: dropped before it returns, it puts the stream it was
+    /// reading back for the next accept. Queued control messages are written
+    /// while it waits.
     pub async fn accept_fetch_stream(
         &self,
     ) -> Result<(AnyFetchHeader, FramedRecvStream), ConnectionError> {
-        let framed = match self.take_deferred_fetch() {
-            Some(framed) => framed,
-            None => FramedRecvStream::new(self.transport.accept_uni().await?),
-        };
-        self.take_in_fetch(framed).await
+        self.control
+            .driving(async {
+                loop {
+                    let mut held = self.next_uni(park::FETCH).await?;
+                    if held.kind() == Kind::Unread {
+                        match held.stream().peek_stream_type().await {
+                            Ok(FETCH_STREAM_TYPE) => held.set_kind(Kind::Fetch),
+                            Ok(_) => {
+                                held.set_kind(Kind::Data);
+                                continue;
+                            }
+                            Err(e) => {
+                                drop(held.release());
+                                return Err(e);
+                            }
+                        }
+                    }
+                    let header = held.stream().read_fetch_header().await;
+                    let Parked { stream, .. } = held.release();
+                    return Ok(self.took_in_fetch(header?, stream));
+                }
+            })
+            .await
     }
 
     /// Read the header of a stream [`accept_data_stream`](Self::accept_data_stream)
@@ -1673,8 +1729,17 @@ impl Connection {
         &self,
         mut framed: FramedRecvStream,
     ) -> Result<(AnyFetchHeader, FramedRecvStream), ConnectionError> {
-        let sid = framed.stream_id();
         let header = framed.read_fetch_header().await?;
+        Ok(self.took_in_fetch(header, framed))
+    }
+
+    /// What taking in a fetch stream does once its header is read.
+    fn took_in_fetch(
+        &self,
+        header: AnyFetchHeader,
+        framed: FramedRecvStream,
+    ) -> (AnyFetchHeader, FramedRecvStream) {
+        let sid = framed.stream_id();
         self.emit(ClientEvent::StreamOpened {
             direction: Direction::Receive,
             stream_kind: StreamKind::Fetch,
@@ -1690,7 +1755,7 @@ impl Connection {
         // `accept_subgroup_stream` does beyond this - the forwarding-preference
         // note, the object measurement - is about a subgroup and has no
         // counterpart on a fetch stream.
-        Ok((header, framed))
+        (header, framed)
     }
 
     /// The stream inside `stream`, with its arrival stamp, refused unless this
@@ -1716,17 +1781,48 @@ impl Connection {
     /// aside for [`accept_fetch_stream`](Self::accept_fetch_stream) with
     /// [`set_aside_fetch_stream`](Self::set_aside_fetch_stream).
     ///
-    /// Streams set aside come back in the order their accepts returned, which
-    /// is arrival order while one task accepts at a time.
+    /// Streams another accept put back come first, earliest arrival first. A
+    /// stream given to `set_aside_fetch_stream` is not handed out again.
+    ///
+    /// Cancel-safe, and writes queued control messages while it waits.
     pub async fn accept_data_stream(&self) -> Result<IncomingDataStream, ConnectionError> {
-        let framed = FramedRecvStream::new(self.transport.accept_uni().await?);
-        let arrival = self.arrivals.fetch_add(1, Ordering::Relaxed);
-        Ok(IncomingDataStream { framed, connection: self.id, arrival })
+        let held = self.control.driving(self.next_uni(park::DATA_STREAM)).await?;
+        let Parked { stamp, stream, .. } = held.release();
+        Ok(IncomingDataStream { framed: stream, connection: self.id, arrival: stamp })
+    }
+
+    /// The next stream an accept that hands out `kinds` may take: the
+    /// earliest parked one, or else the transport's next, stamped. A stream
+    /// another accept puts back while this waits on the transport is seen at
+    /// once.
+    async fn next_uni(
+        &self,
+        kinds: &[Kind],
+    ) -> Result<park::Held<'_, FramedRecvStream>, ConnectionError> {
+        let waiter = self.park.waiter();
+        let mut accept = pin!(self.transport.accept_uni());
+        poll_fn(|cx| {
+            waiter.register(cx.waker());
+            if let Some(parked) = self.park.take(kinds) {
+                return Poll::Ready(Ok(self.park.hold(parked)));
+            }
+            match accept.as_mut().poll(cx) {
+                Poll::Ready(Ok(recv)) => {
+                    let stamp = self.arrivals.fetch_add(1, Ordering::Relaxed);
+                    let stream = FramedRecvStream::new(recv);
+                    Poll::Ready(Ok(self.park.hold(Parked { stamp, kind: Kind::Unread, stream })))
+                }
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
     }
 
     /// Queue a stream [`accept_data_stream`](Self::accept_data_stream) returned for
     /// [`accept_fetch_stream`](Self::accept_fetch_stream), which hands the streams
     /// set aside out in arrival order, before any stream it accepts itself.
+    /// [`accept_data_stream`](Self::accept_data_stream) never hands it out again.
     ///
     /// A stream another connection accepted is refused with
     /// [`ConnectionError::DataStreamState`] and dropped.
@@ -1734,28 +1830,47 @@ impl Connection {
         &self,
         stream: IncomingDataStream,
     ) -> Result<(), ConnectionError> {
-        let (arrival, framed) = self.own(stream)?;
-        let mut queue = self.deferred_fetch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let at = queue.partition_point(|(earlier, _)| *earlier < arrival);
-        queue.insert(at, (arrival, framed));
+        let (stamp, stream) = self.own(stream)?;
+        self.park.insert(Parked { stamp, kind: Kind::SetAside, stream });
         Ok(())
-    }
-
-    /// Take the earliest-arrived stream
-    /// [`set_aside_fetch_stream`](Self::set_aside_fetch_stream) queued, if any.
-    fn take_deferred_fetch(&self) -> Option<FramedRecvStream> {
-        let mut queue = self.deferred_fetch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.pop_front().map(|(_, framed)| framed)
     }
 
     /// Accept an incoming unidirectional data stream and read its subgroup
     /// header.
+    ///
+    /// Streams another accept put back come first, earliest arrival first. A
+    /// FETCH_HEADER stream is never read as a subgroup: it is set aside for
+    /// [`accept_fetch_stream`](Self::accept_fetch_stream), and this waits for
+    /// the next stream. A fetch stream stays parked until a fetch accept takes
+    /// it, so a caller that runs only this accept never sees it, and this one
+    /// stalls while the peer sends only fetch streams.
+    ///
+    /// Cancel-safe: dropped before it returns, it puts the stream it was
+    /// reading back for the next accept. Queued control messages are written
+    /// while it waits.
     pub async fn accept_subgroup_stream(
         &self,
     ) -> Result<(AnySubgroupHeader, FramedRecvStream), ConnectionError> {
-        let recv = self.transport.accept_uni().await?;
-        let framed = FramedRecvStream::new(recv);
-        self.take_in_subgroup(framed).await
+        self.control
+            .driving(async {
+                loop {
+                    let mut held = self.next_uni(park::SUBGROUP).await?;
+                    match held.stream().peek_stream_type().await {
+                        Ok(FETCH_STREAM_TYPE) => held.set_kind(Kind::Fetch),
+                        Ok(_) => {
+                            held.set_kind(Kind::Data);
+                            let header = held.stream().read_subgroup_header().await;
+                            let Parked { stream, .. } = held.release();
+                            return self.took_in_subgroup(header?, stream);
+                        }
+                        Err(e) => {
+                            drop(held.release());
+                            return Err(e);
+                        }
+                    }
+                }
+            })
+            .await
     }
 
     /// Read the header of a stream [`accept_data_stream`](Self::accept_data_stream)
@@ -1780,8 +1895,17 @@ impl Connection {
         &self,
         mut framed: FramedRecvStream,
     ) -> Result<(AnySubgroupHeader, FramedRecvStream), ConnectionError> {
-        let sid = framed.stream_id();
         let header = framed.read_subgroup_header().await?;
+        self.took_in_subgroup(header, framed)
+    }
+
+    /// What taking in a subgroup stream does once its header is read.
+    fn took_in_subgroup(
+        &self,
+        header: AnySubgroupHeader,
+        mut framed: FramedRecvStream,
+    ) -> Result<(AnySubgroupHeader, FramedRecvStream), ConnectionError> {
+        let sid = framed.stream_id();
         self.emit(ClientEvent::StreamOpened {
             direction: Direction::Receive,
             stream_kind: StreamKind::Subgroup,
@@ -1794,14 +1918,17 @@ impl Connection {
         });
         // Every object on a subgroup stream has the Subgroup preference, so
         // the header settles the track's framing before a single object is
-        // read.
-        self.endpoint.note_object_forwarding_preference(
-            header.track_alias(),
-            ObjectForwardingPreference::Subgroup,
-        )?;
-        // The track is resolved here and not inside the stream: it takes the
-        // endpoint's alias table, which a stream handle has no way back to.
-        if let Some(objects) = self.endpoint.track_objects(header.track_alias()) {
+        // read. The track is resolved here and not inside the stream: it takes
+        // the endpoint's alias table, which a stream handle has no way back
+        // to. Both in one call, so the alias names one track for both.
+        let alias = header.track_alias();
+        let (noted, objects) = self.control.with(|ep| {
+            let noted =
+                ep.note_object_forwarding_preference(alias, ObjectForwardingPreference::Subgroup);
+            (noted, ep.track_objects(alias))
+        })?;
+        noted?;
+        if let Some(objects) = objects {
             framed.measure_objects_against(objects, header.group_id());
         }
         Ok((header, framed))
@@ -1820,10 +1947,12 @@ impl Connection {
     ) -> Result<(), ConnectionError> {
         // Before anything is encoded, for the reason `open_subgroup_stream`
         // gives.
-        self.endpoint.note_object_forwarding_preference(
-            header.meta().track_alias,
-            ObjectForwardingPreference::Datagram,
-        )?;
+        self.control.with(|ep| {
+            ep.note_object_forwarding_preference(
+                header.meta().track_alias,
+                ObjectForwardingPreference::Datagram,
+            )
+        })??;
         let mut buf = Vec::new();
         header.encode(&mut buf)?;
         buf.extend_from_slice(payload);
@@ -1837,8 +1966,10 @@ impl Connection {
     }
 
     /// Receive a datagram and decode its header.
+    ///
+    /// Cancel-safe, and writes queued control messages while it waits.
     pub async fn recv_datagram(&self) -> Result<(AnyDatagramHeader, Bytes), ConnectionError> {
-        let data = self.transport.recv_datagram().await?;
+        let data = self.control.driving(self.transport.recv_datagram()).await?;
         let mut cursor = &data[..];
         let header = AnyDatagramHeader::decode(DraftVersion::Draft09, &mut cursor)?;
         let consumed = data.len() - cursor.len();
@@ -1850,31 +1981,42 @@ impl Connection {
         });
         // A datagram is the other framing, and it settles the track's just as a
         // subgroup header does.
-        self.endpoint.note_object_forwarding_preference(
-            header.meta().track_alias,
-            ObjectForwardingPreference::Datagram,
-        )?;
+        self.control.with(|ep| {
+            ep.note_object_forwarding_preference(
+                header.meta().track_alias,
+                ObjectForwardingPreference::Datagram,
+            )
+        })??;
         // A datagram is a whole object, so the connection can measure it
         // without help from the caller.
         let meta = header.meta();
-        self.endpoint.note_received_object(
-            meta.track_alias,
-            ObjectLocation { group: meta.group_id, object: meta.object_id },
-            object_role(meta.status),
-        )?;
+        self.control.with(|ep| {
+            ep.note_received_object(
+                meta.track_alias,
+                ObjectLocation { group: meta.group_id, object: meta.object_id },
+                object_role(meta.status),
+            )
+        })??;
         Ok((header, payload))
     }
 
     // ── Accessors ───────────────────────────────────────────
 
-    /// Access the underlying endpoint state machine.
-    pub fn endpoint(&self) -> &Endpoint {
-        &self.endpoint
+    /// Run `f` on the endpoint state machine and return what it returns.
+    ///
+    /// `f` runs under the connection's lock, so it cannot await and nothing
+    /// it borrows outlives it. It must not call a method of this connection
+    /// that reaches the endpoint or the control stream: that panics. If an
+    /// earlier closure panicked, the session is already closed and `f` sees
+    /// the endpoint as that panic left it.
+    pub fn with_endpoint<R>(&self, f: impl FnOnce(&Endpoint) -> R) -> R {
+        self.control.with_recovered(|ep| f(ep))
     }
 
-    /// Mutable access to the endpoint state machine.
-    pub fn endpoint_mut(&mut self) -> &mut Endpoint {
-        &mut self.endpoint
+    /// [`Self::with_endpoint`] with mutable access. A message `f` builds is
+    /// not sent: use [`Self::queue`] or [`Self::queue_request`] for that.
+    pub fn with_endpoint_mut<R>(&self, f: impl FnOnce(&mut Endpoint) -> R) -> R {
+        self.control.with_recovered(f)
     }
 
     /// The SETUP message the server answered the handshake with.
@@ -1897,7 +2039,7 @@ impl Connection {
 
     /// Get the negotiated MoQT version.
     pub fn negotiated_version(&self) -> Option<VarInt> {
-        self.endpoint.negotiated_version()
+        self.control.with_recovered(|ep| ep.negotiated_version())
     }
 
     /// Which of this draft's *own* `ConnectionError` variants this error is,
@@ -1929,6 +2071,11 @@ impl Connection {
             | ConnectionError::InvalidAddress(_)
             | ConnectionError::TlsConfig(_)
             | ConnectionError::DataStreamState(_) => None,
+            // This side's state, not the peer's: a closure that panicked, or a
+            // second read started while one was in progress.
+            ConnectionError::Poisoned | ConnectionError::ControlReadInProgress => {
+                Some(crate::above_codec_rules::DraftSpecificCause::LocalRefusal)
+            }
             // This build decoding a message and then failing to narrow it to
             // its own draft. Nothing reached the wire and no peer is
             // implicated, which is the whole reason it is not
@@ -2142,60 +2289,6 @@ impl Connection {
         }
     }
 
-    /// Close the session on the wire when a decode failure is one draft-09
-    /// answers with a close, and hand the error back unchanged.
-    /// Without it every bound the decoder enforces would stop at *this endpoint
-    /// refused the frame* while the peer, which is the one that broke the rule,
-    /// saw a session that was still open and went on sending. "MUST close the
-    /// session" is a statement about the wire.
-    fn close_for_codec(&self, err: ConnectionError) -> ConnectionError {
-        if let ConnectionError::Codec(inner) = &err {
-            if let Some(code) = Self::codec_session_error_code(inner) {
-                // QUIC application error codes are 62-bit; every code in this
-                // registry is far below `u32::MAX`, and saturating rather than
-                // truncating means a future code that is not could never be
-                // reported as a different, assigned one.
-                let wire_code = u32::try_from(code.as_u64()).unwrap_or(u32::MAX);
-                self.close(wire_code, inner.to_string().as_bytes());
-            }
-        }
-        err
-    }
-
-    /// Close the session on the wire when the endpoint says a violation is
-    /// fatal to it, and hand the error back unchanged.
-    ///
-    /// [`EndpointError::session_error_code`] answers `Some` for exactly the
-    /// errors this draft ends the session over, and the endpoint has already
-    /// moved its own state machine to Closed by the time this runs. Without
-    /// this step that move is purely internal: the local endpoint refuses to
-    /// start anything new while the peer, which is the one that broke the
-    /// rule, sees a session that is still open and goes on sending. A rule
-    /// that names a session termination code is a statement about the wire,
-    /// so it takes a CONNECTION_CLOSE to satisfy it.
-    ///
-    /// The reason phrase is the error's own `Display` text, which names the
-    /// rule rather than repeating the numeric code the close already carries.
-    ///
-    /// Errors that answer `None` are recoverable and nothing is sent.
-    fn close_for(&self, err: &EndpointError) {
-        if let Some(code) = err.session_error_code() {
-            // QUIC application error codes are 62-bit; every code in this
-            // registry is far below `u32::MAX`, and saturating rather than
-            // truncating means a future code that is not could never be
-            // reported as a different, assigned one.
-            let wire_code = u32::try_from(code.as_u64()).unwrap_or(u32::MAX);
-            self.close(wire_code, err.to_string().as_bytes());
-        }
-    }
-
-    /// [`close_for`](Self::close_for), then the error unchanged, for the
-    /// common case where the endpoint's error is also what the caller returns.
-    fn close_if_session_fatal(&self, err: EndpointError) -> ConnectionError {
-        self.close_for(&err);
-        ConnectionError::Endpoint(err)
-    }
-
     /// Close the session over a rule broken on a data stream, reporting whether
     /// it did.
     ///
@@ -2239,9 +2332,105 @@ impl Connection {
     }
 
     /// Close the connection.
+    ///
+    /// Every pending and later write on the control stream fails. Must not
+    /// be called from inside [`Self::with_endpoint`] or from an observer's
+    /// report of a sent frame: that panics.
     pub fn close(&self, code: u32, reason: &[u8]) {
-        self.emit(ClientEvent::Closed { code, reason: reason.to_vec() });
-        self.transport.close(code, reason);
+        self.control.close(code, reason);
+    }
+}
+
+/// The control plane's view of a draft-09 endpoint.
+impl ControlEndpoint for Endpoint {
+    type Message = ControlMessage;
+    type EndpointError = EndpointError;
+    type Error = ConnectionError;
+    type Event = ClientEvent;
+    type Observer = dyn ConnectionObserver;
+    type Reader = FramedRecvStream;
+    type Limits = ();
+
+    fn encode(_: &(), msg: &ControlMessage, out: &mut Vec<u8>) -> Result<(), ConnectionError> {
+        AnyControlMessage::Draft09(msg.clone()).encode(out)?;
+        Ok(())
+    }
+
+    fn deliver(observer: &dyn ConnectionObserver, event: ClientEvent) {
+        observer.on_event_owned(event);
+    }
+
+    fn sent_event(msg: ControlMessage, raw: Vec<u8>) -> ClientEvent {
+        ClientEvent::ControlMessage {
+            direction: Direction::Send,
+            message: AnyControlMessage::Draft09(msg),
+            raw: Some(raw),
+        }
+    }
+
+    fn received_event(msg: &ControlMessage, raw: Vec<u8>) -> ClientEvent {
+        ClientEvent::ControlMessage {
+            direction: Direction::Receive,
+            message: AnyControlMessage::Draft09(msg.clone()),
+            raw: Some(raw),
+        }
+    }
+
+    fn closed_event(code: u32, reason: &[u8]) -> ClientEvent {
+        ClientEvent::Closed { code, reason: reason.to_vec() }
+    }
+
+    fn dispatched_event(msg: &ControlMessage) -> Option<ClientEvent> {
+        match msg {
+            ControlMessage::GoAway(ga) => {
+                Some(ClientEvent::Draining { new_session_uri: ga.new_session_uri.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    async fn read_frame(
+        reader: &mut FramedRecvStream,
+        _: &(),
+    ) -> Result<(ControlMessage, Vec<u8>), ConnectionError> {
+        let (any, raw) = reader.read_control(true).await?;
+        match any {
+            AnyControlMessage::Draft09(msg) => Ok((msg, raw.unwrap_or_default())),
+            // `AnyControlMessage` carries one variant per enabled draft feature. With draft 09
+            // the only one enabled the arm above is exhaustive and this rejection arm
+            // unreachable. Compiled in every configuration with the lint allowed, rather than
+            // gated on a `cfg` naming the other drafts: such a list has to be edited in every
+            // draft module whenever a draft is added, and a copy that omits one leaves this
+            // match non-exhaustive.
+            #[allow(unreachable_patterns)]
+            _ => Err(ConnectionError::ControlMessageNarrowing),
+        }
+    }
+
+    fn take_refused(reader: &mut FramedRecvStream) -> Option<Vec<u8>> {
+        reader.take_refused()
+    }
+
+    /// A decode failure draft-09 answers by closing the session, so the
+    /// peer that broke the rule sees the close.
+    fn read_close(err: &ConnectionError) -> Option<(u32, String)> {
+        let ConnectionError::Codec(inner) = err else { return None };
+        let code = Connection::codec_session_error_code(inner)?;
+        // Saturating: a code past `u32::MAX` is never reported as a different,
+        // assigned one.
+        Some((u32::try_from(code.as_u64()).unwrap_or(u32::MAX), inner.to_string()))
+    }
+
+    /// [`EndpointError::session_error_code`] answers `Some` for exactly the
+    /// errors this draft ends the session over, and the endpoint has already
+    /// moved itself to Closed. The reason phrase names the rule.
+    fn dispatch_close(err: &EndpointError) -> Option<(u32, String)> {
+        let code = err.session_error_code()?;
+        Some((u32::try_from(code.as_u64()).unwrap_or(u32::MAX), err.to_string()))
+    }
+
+    fn refused_event(err: &ConnectionError, raw: Vec<u8>) -> Option<ClientEvent> {
+        Connection::refused_event(err, Some(raw))
     }
 }
 

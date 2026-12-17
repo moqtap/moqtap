@@ -286,7 +286,7 @@ macro_rules! gap_withdrawal_gate {
                 let config = ClientConfig::new(TransportType::Quic)
                     .with_skip_cert_verification(true)
                     .with_setup_parameters(setup_parameters());
-                let mut conn =
+                let conn =
                     tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), config))
                         .await
                         .expect("connect did not finish")
@@ -310,7 +310,7 @@ macro_rules! gap_withdrawal_gate {
                 assert!(!conn.close_for_data_stream(&err), "the error closed the session");
                 assert!(conn.withdraw_for_subgroup_stream(&header, &err).await);
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::PriorGroupIdGap)
                 );
 

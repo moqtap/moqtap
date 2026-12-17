@@ -28,6 +28,28 @@ use std::sync::Arc;
 use moqtap_codec::kvp::KeyValuePair;
 use moqtap_codec::version::DraftVersion;
 
+/// Await a subscribe on drafts 07-11 under the lowest free Track Alias,
+/// taking the next free one when another task bound that alias first.
+///
+/// The endpoint refuses an alias another track holds before it allocates
+/// anything, so a refused attempt spends nothing. The same alias refused twice
+/// means nothing changed, and that refusal is returned.
+#[allow(unused_macros)]
+macro_rules! with_free_alias {
+    ($c:ident, $module:ident, |$alias:ident| $call:expr) => {{
+        let mut refused = None;
+        loop {
+            let $alias = $c.next_free_track_alias();
+            match $call.await {
+                Err(crate::$module::connection::ConnectionError::Endpoint(
+                    crate::$module::endpoint::EndpointError::TrackAliasInUse { .. },
+                )) if refused != Some($alias) => refused = Some($alias),
+                result => break result,
+            }
+        }
+    }};
+}
+
 /// Generates the `AnyConnection` and `AnyClientEvent` enums plus the per-draft
 /// observer adapter, with one variant per enabled draft feature.
 macro_rules! dispatch_all {
@@ -103,13 +125,11 @@ macro_rules! dispatch_all {
             ///
             /// Replaces any previously attached observer.
             #[allow(unused_variables)]
-            pub fn set_observer(&mut self, observer: Arc<dyn AnyConnectionObserver>) {
+            pub fn set_observer(&self, observer: Arc<dyn AnyConnectionObserver>) {
                 match self {
                     $(
                         #[cfg(feature = $feat)]
-                        Self::$variant(c) => {
-                            c.set_observer(Box::new($variant::Adapter(observer)));
-                        }
+                        Self::$variant(c) => c.set_observer(Arc::new($variant::Adapter(observer))),
                     )+
                     #[allow(unreachable_patterns)]
                     _ => {}
@@ -117,7 +137,7 @@ macro_rules! dispatch_all {
             }
 
             /// Remove any attached observer.
-            pub fn clear_observer(&mut self) {
+            pub fn clear_observer(&self) {
                 match self {
                     $(
                         #[cfg(feature = $feat)]
@@ -1978,8 +1998,8 @@ impl AnyRequest {
 ///
 /// Dropping an unanswered request from draft-17 on resets its stream, which the
 /// peer reads as a refusal. Dropping a [`AnyInboundRequest::ControlPlane`] does
-/// nothing at all, and the peer is left waiting — refusing there means sending
-/// the draft's own error message through the variant.
+/// nothing at all, and the peer is left waiting: refuse it with
+/// [`AnyConnection::refuse`].
 #[allow(clippy::large_enum_variant)]
 #[must_use = "dropping an unanswered request refuses it on the drafts that can"]
 pub enum AnyInboundRequest {
@@ -3825,79 +3845,117 @@ impl AnyConnection {
         }
     }
 
-    /// Read and dispatch one control message on the active draft. Draft-specific
-    /// control-message return values are discarded because event delivery goes
-    /// through the attached observer; callers only care about success/failure.
-    pub async fn recv_and_dispatch(&mut self) -> Result<(), AnyConnectionError> {
+    /// Read and dispatch one control message on the active draft, and return
+    /// it.
+    ///
+    /// The endpoint has acted on the message before it is returned, so the
+    /// session's state is correct whether the caller inspects it or not.
+    pub async fn recv_and_dispatch(
+        &self,
+    ) -> Result<moqtap_codec::dispatch::AnyControlMessage, AnyConnectionError> {
         match self {
             #[cfg(feature = "draft07")]
-            Self::Draft07(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft07(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft07)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft08")]
-            Self::Draft08(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft08(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft08)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft09")]
-            Self::Draft09(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft09(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft09)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft10")]
-            Self::Draft10(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft10(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft10)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft11")]
-            Self::Draft11(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft11(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft11)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft12")]
-            Self::Draft12(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft12(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft12)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft13")]
-            Self::Draft13(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft13(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft13)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft14")]
-            Self::Draft14(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft14(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft14)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft15")]
-            Self::Draft15(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft15(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft15)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft16")]
-            Self::Draft16(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft16(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft16)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft17")]
-            Self::Draft17(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft17(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft17)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft18")]
-            Self::Draft18(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft18(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft18)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft19")]
-            Self::Draft19(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft19(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft19)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft20")]
-            Self::Draft20(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft20(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft20)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft21")]
-            Self::Draft21(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft21(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft21)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft22")]
-            Self::Draft22(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft22(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft22)
+                .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft23")]
-            Self::Draft23(c) => {
-                c.recv_and_dispatch().await.map(|_| ()).map_err(AnyConnectionError::from)
-            }
+            Self::Draft23(c) => c
+                .recv_and_dispatch()
+                .await
+                .map(moqtap_codec::dispatch::AnyControlMessage::Draft23)
+                .map_err(AnyConnectionError::from),
             #[allow(unreachable_patterns)]
             _ => Err(AnyConnectionError::facade("AnyConnection has no enabled variants")),
         }
@@ -3955,7 +4013,7 @@ impl AnyConnection {
     /// rather than silently read on the wrong stream.
     #[allow(unused_variables)]
     pub async fn recv_response(
-        &mut self,
+        &self,
         request: &mut AnyRequest,
     ) -> Result<Option<moqtap_codec::dispatch::AnyControlMessage>, AnyConnectionError> {
         // Used only by the per-draft arms below, so a build with no draft
@@ -4109,7 +4167,7 @@ impl AnyConnection {
     /// handle `subscribe` returned.
     #[allow(unused_variables)]
     pub async fn unsubscribe(
-        &mut self,
+        &self,
         request_id: moqtap_codec::varint::VarInt,
     ) -> Result<(), AnyConnectionError> {
         match self {
@@ -4189,7 +4247,7 @@ impl AnyConnection {
     /// the two kinds of handle differ.
     #[allow(unused_variables)]
     pub async fn subscribe(
-        &mut self,
+        &self,
         namespace: moqtap_codec::types::TrackNamespace,
         track_name: Vec<u8>,
         subscriber_priority: u8,
@@ -4209,74 +4267,63 @@ impl AnyConnection {
             // alias comes from the endpoint's own table of live bindings; see
             // this method's docs for why it is not an argument.
             #[cfg(feature = "draft07")]
-            Self::Draft07(c) => {
-                let alias = c.next_free_track_alias();
-                c.subscribe(
-                    alias,
-                    namespace,
-                    track_name,
-                    subscriber_priority,
-                    group_order,
-                    filter_type,
-                )
-                .await
-                .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
-                .map_err(AnyConnectionError::from)
-            }
+            Self::Draft07(c) => with_free_alias!(c, draft07, |alias| c.subscribe(
+                alias,
+                namespace.clone(),
+                track_name.clone(),
+                subscriber_priority,
+                group_order,
+                filter_type,
+            ))
+            .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
+            .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft08")]
-            Self::Draft08(c) => {
-                let alias = c.next_free_track_alias();
-                c.subscribe(
-                    alias,
-                    namespace,
-                    track_name,
-                    subscriber_priority,
-                    group_order,
-                    filter_type,
-                )
-                .await
-                .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
-                .map_err(AnyConnectionError::from)
-            }
+            Self::Draft08(c) => with_free_alias!(c, draft08, |alias| c.subscribe(
+                alias,
+                namespace.clone(),
+                track_name.clone(),
+                subscriber_priority,
+                group_order,
+                filter_type,
+            ))
+            .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
+            .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft09")]
-            Self::Draft09(c) => {
-                let alias = c.next_free_track_alias();
-                c.subscribe(
-                    alias,
-                    namespace,
-                    track_name,
-                    subscriber_priority,
-                    group_order,
-                    filter_type,
-                )
-                .await
-                .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
-                .map_err(AnyConnectionError::from)
-            }
+            Self::Draft09(c) => with_free_alias!(c, draft09, |alias| c.subscribe(
+                alias,
+                namespace.clone(),
+                track_name.clone(),
+                subscriber_priority,
+                group_order,
+                filter_type,
+            ))
+            .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
+            .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft10")]
-            Self::Draft10(c) => {
-                let alias = c.next_free_track_alias();
-                c.subscribe(
-                    alias,
-                    namespace,
-                    track_name,
-                    subscriber_priority,
-                    group_order,
-                    filter_type,
-                )
-                .await
-                .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
-                .map_err(AnyConnectionError::from)
-            }
+            Self::Draft10(c) => with_free_alias!(c, draft10, |alias| c.subscribe(
+                alias,
+                namespace.clone(),
+                track_name.clone(),
+                subscriber_priority,
+                group_order,
+                filter_type,
+            ))
+            .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
+            .map_err(AnyConnectionError::from),
             #[cfg(feature = "draft11")]
             Self::Draft11(c) => {
                 let ft = VarInt::from_u64(filter_type as u64)
                     .map_err(|e| AnyConnectionError::facade(e.to_string()))?;
-                let alias = c.next_free_track_alias();
-                c.subscribe(alias, namespace, track_name, subscriber_priority, group_order, ft)
-                    .await
-                    .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
-                    .map_err(AnyConnectionError::from)
+                with_free_alias!(c, draft11, |alias| c.subscribe(
+                    alias,
+                    namespace.clone(),
+                    track_name.clone(),
+                    subscriber_priority,
+                    group_order,
+                    ft
+                ))
+                .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
+                .map_err(AnyConnectionError::from)
             }
             #[cfg(feature = "draft12")]
             Self::Draft12(c) => {
@@ -4437,7 +4484,7 @@ impl AnyConnection {
     /// and dropping it cancels the subscription.
     #[allow(unused_variables)]
     pub async fn subscribe_range(
-        &mut self,
+        &self,
         namespace: moqtap_codec::types::TrackNamespace,
         track_name: Vec<u8>,
         subscriber_priority: u8,
@@ -4457,17 +4504,15 @@ impl AnyConnection {
             #[cfg(feature = "draft07")]
             Self::Draft07(c) => {
                 let end = range.inline_end_location()?;
-                let alias = c.next_free_track_alias();
-                c.subscribe_range(
+                with_free_alias!(c, draft07, |alias| c.subscribe_range(
                     alias,
-                    namespace,
-                    track_name,
+                    namespace.clone(),
+                    track_name.clone(),
                     subscriber_priority,
                     group_order,
                     start,
                     end,
-                )
-                .await
+                ))
                 .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
                 .map_err(AnyConnectionError::from)
             }
@@ -4479,17 +4524,15 @@ impl AnyConnection {
             Self::Draft08(c) => {
                 let end =
                     range.group_only_end(draft)?.map(moqtap_codec::varint::VarInt::from_u64_moqt);
-                let alias = c.next_free_track_alias();
-                c.subscribe_range(
+                with_free_alias!(c, draft08, |alias| c.subscribe_range(
                     alias,
-                    namespace,
-                    track_name,
+                    namespace.clone(),
+                    track_name.clone(),
                     subscriber_priority,
                     group_order,
                     start,
                     end,
-                )
-                .await
+                ))
                 .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
                 .map_err(AnyConnectionError::from)
             }
@@ -4497,17 +4540,15 @@ impl AnyConnection {
             Self::Draft09(c) => {
                 let end =
                     range.group_only_end(draft)?.map(moqtap_codec::varint::VarInt::from_u64_moqt);
-                let alias = c.next_free_track_alias();
-                c.subscribe_range(
+                with_free_alias!(c, draft09, |alias| c.subscribe_range(
                     alias,
-                    namespace,
-                    track_name,
+                    namespace.clone(),
+                    track_name.clone(),
                     subscriber_priority,
                     group_order,
                     start,
                     end,
-                )
-                .await
+                ))
                 .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
                 .map_err(AnyConnectionError::from)
             }
@@ -4515,17 +4556,15 @@ impl AnyConnection {
             Self::Draft10(c) => {
                 let end =
                     range.group_only_end(draft)?.map(moqtap_codec::varint::VarInt::from_u64_moqt);
-                let alias = c.next_free_track_alias();
-                c.subscribe_range(
+                with_free_alias!(c, draft10, |alias| c.subscribe_range(
                     alias,
-                    namespace,
-                    track_name,
+                    namespace.clone(),
+                    track_name.clone(),
                     subscriber_priority,
                     group_order,
                     start,
                     end,
-                )
-                .await
+                ))
                 .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
                 .map_err(AnyConnectionError::from)
             }
@@ -4533,17 +4572,15 @@ impl AnyConnection {
             Self::Draft11(c) => {
                 let end =
                     range.group_only_end(draft)?.map(moqtap_codec::varint::VarInt::from_u64_moqt);
-                let alias = c.next_free_track_alias();
-                c.subscribe_range(
+                with_free_alias!(c, draft11, |alias| c.subscribe_range(
                     alias,
-                    namespace,
-                    track_name,
+                    namespace.clone(),
+                    track_name.clone(),
                     subscriber_priority,
                     group_order,
                     start,
                     end,
-                )
-                .await
+                ))
                 .map(|request_id| AnyRequest::ControlPlane { request_id, draft })
                 .map_err(AnyConnectionError::from)
             }
@@ -4775,7 +4812,7 @@ impl AnyConnection {
     /// and dropping it cancels the fetch.
     #[allow(unused_variables)]
     pub async fn fetch(
-        &mut self,
+        &self,
         namespace: moqtap_codec::types::TrackNamespace,
         track_name: Vec<u8>,
         range: FetchRange,
@@ -5127,7 +5164,7 @@ impl AnyConnection {
     /// out on and dropping it cancels the fetch.
     #[allow(unused_variables)]
     pub async fn fetch_joining(
-        &mut self,
+        &self,
         joining_request_id: moqtap_codec::varint::VarInt,
         start: JoiningStart,
     ) -> Result<AnyRequest, AnyConnectionError> {
@@ -5406,7 +5443,7 @@ impl AnyConnection {
     /// dropping it cancels the query.
     #[allow(unused_variables)]
     pub async fn track_status(
-        &mut self,
+        &self,
         namespace: moqtap_codec::types::TrackNamespace,
         track_name: Vec<u8>,
     ) -> Result<AnyRequest, AnyConnectionError> {
@@ -5539,7 +5576,7 @@ impl AnyConnection {
     /// and dropping it cancels the namespace subscription.
     #[allow(unused_variables)]
     pub async fn subscribe_namespace(
-        &mut self,
+        &self,
         namespace_prefix: moqtap_codec::types::TrackNamespace,
     ) -> Result<AnyRequest, AnyConnectionError> {
         // Only the draft-16 and draft-17 arms below build a subscribe-options
@@ -5677,7 +5714,7 @@ impl AnyConnection {
     /// only way to withdraw one.
     #[allow(unused_variables)]
     pub async fn publish_namespace(
-        &mut self,
+        &self,
         namespace: moqtap_codec::types::TrackNamespace,
     ) -> Result<AnyRequest, AnyConnectionError> {
         let draft = self.draft();
@@ -5804,7 +5841,7 @@ impl AnyConnection {
     /// [`AnyRequest::request_id`] afterwards.
     #[allow(unused_variables)]
     pub async fn publish_namespace_done(
-        &mut self,
+        &self,
         request: &AnyRequest,
         namespace: moqtap_codec::types::TrackNamespace,
     ) -> Result<(), AnyConnectionError> {
@@ -5875,7 +5912,7 @@ impl AnyConnection {
     /// drafts 17-23 dropping it resets the stream, which cancels the offer.
     #[allow(unused_variables)]
     pub async fn publish(
-        &mut self,
+        &self,
         namespace: moqtap_codec::types::TrackNamespace,
         track_name: Vec<u8>,
         track_alias: moqtap_codec::varint::VarInt,
@@ -6026,7 +6063,7 @@ impl AnyConnection {
     /// stream, and from draft-17 the receive half stays open after the FIN.
     #[allow(unused_variables)]
     pub async fn publish_done(
-        &mut self,
+        &self,
         request: &mut AnyRequest,
         status_code: moqtap_codec::varint::VarInt,
         stream_count: moqtap_codec::varint::VarInt,
@@ -6153,7 +6190,7 @@ impl AnyConnection {
     /// the value the facade sends. Drafts before 12 have no PUBLISH.
     #[allow(unused_variables)]
     pub async fn subscribe_tracks(
-        &mut self,
+        &self,
         namespace_prefix: moqtap_codec::types::TrackNamespace,
         forward: moqtap_codec::types::Forward,
     ) -> Result<AnyRequest, AnyConnectionError> {
@@ -6243,7 +6280,7 @@ impl AnyConnection {
     /// a FETCH there is returned unanswered.
     /// [`AnyConnection::recv_inbound_serving_fetch`] hands a FETCH over to be
     /// served.
-    pub async fn recv_inbound(&mut self) -> Result<AnyArrival, AnyConnectionError> {
+    pub async fn recv_inbound(&self) -> Result<AnyArrival, AnyConnectionError> {
         Ok(match self.recv_inbound_serving_fetch().await? {
             AnyServedArrival::Subscribe { message, request } => {
                 AnyArrival::Subscribe { message, request }
@@ -6298,22 +6335,15 @@ impl AnyConnection {
     /// message in [`AnyArrival::Subscribe`]. The argument is accepted and
     /// dropped there rather than the signature splitting in two.
     ///
-    /// # Drafts 07 through 10 have an arm here and no way to be reached
+    /// # Credit
     ///
-    /// Not a gap in this call. A request is legal only below the ceiling its
-    /// recipient granted, and a ceiling nobody granted is zero, which forbids
-    /// every request. Drafts 11 and later let this side grant one in
-    /// CLIENT_SETUP, as Setup Parameter `0x02`; drafts 07 through 10 grant it
-    /// with the MAX_SUBSCRIBE_ID **message**, type `0x15`, and no `Connection`
-    /// in this crate has an entry point for sending one. So a peer's SUBSCRIBE
-    /// on those four drafts is refused for exceeding a ceiling of zero long
-    /// before it reaches here.
-    ///
-    /// The arms stay because they are right and become reachable the day that
-    /// message can be sent, without being touched.
+    /// A request is legal only below the ceiling its recipient granted, and a
+    /// ceiling nobody granted is zero. Drafts 11-16 let this side grant one in
+    /// CLIENT_SETUP; drafts 07-10 grant it only with the MAX_SUBSCRIBE_ID
+    /// message. [`AnyConnection::grant_requests`] sends either message.
     #[allow(unused_variables)]
     pub async fn accept_subscribe(
-        &mut self,
+        &self,
         request: &mut AnyInboundRequest,
         track_alias: moqtap_codec::varint::VarInt,
         largest_location: Option<moqtap_codec::types::Location>,
@@ -7128,7 +7158,7 @@ impl AnyConnection {
     /// `Connection::send_on_request_stream` through the variant.
     #[allow(unused_variables)]
     pub async fn subscribe_update(
-        &mut self,
+        &self,
         subscription_request_id: moqtap_codec::varint::VarInt,
         start_location: moqtap_codec::types::Location,
         end_group: moqtap_codec::varint::VarInt,
@@ -7248,6 +7278,11 @@ impl AnyInboundFetch {
     /// Always `false` on drafts 11-18.
     pub fn has_range_filters(&self) -> bool {
         self.range_filters
+    }
+
+    /// The request handle, for [`AnyConnection::refuse`].
+    pub fn into_request(self) -> AnyInboundRequest {
+        self.request
     }
 
     /// FIN the request stream once the FETCH has been answered, on drafts
@@ -7427,6 +7462,92 @@ impl FetchRefusal {
             (Self::InvalidJoining, 15..=19) => Some(0x32),
             (Self::InvalidFilter, 19..=23) => Some(0x36),
             _ => None,
+        }
+    }
+}
+
+/// Why [`AnyConnection::refuse`] refuses a peer's request, mapped to each
+/// draft's code by [`Refusal::code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// This session does not serve the request's kind.
+    NotSupported,
+    /// The kind is served, and the track or namespace is not here.
+    DoesNotExist,
+    /// This error code, sent unchanged on every draft.
+    Code(u64),
+}
+
+impl Refusal {
+    /// The error code `draft` assigns this refusal, or `None` where the draft
+    /// assigns none. `offer` is true for a PUBLISH or PUBLISH_NAMESPACE the
+    /// peer sent.
+    ///
+    /// Draft-07 has Track Does Not Exist (0x3) for SUBSCRIBE_ERROR, no Not
+    /// Supported, and nothing for an offer. Drafts 08-14 use 0x3 for Not Supported and 0x4 for the
+    /// kind's own "not here" code in every error message (Track Does Not
+    /// Exist, Uninterested, Namespace Prefix Unknown). Drafts 15-23 use
+    /// REQUEST_ERROR: NOT_SUPPORTED 0x3, DOES_NOT_EXIST 0x10 for a request and
+    /// UNINTERESTED 0x20 for an offer.
+    pub fn code(self, draft: DraftVersion, offer: bool) -> Option<u64> {
+        match (self, draft.number()) {
+            (Self::Code(code), _) => Some(code),
+            (Self::NotSupported, 8..=23) => Some(0x3),
+            (Self::DoesNotExist, 7) if !offer => Some(0x3),
+            (Self::DoesNotExist, 8..=14) => Some(0x4),
+            (Self::DoesNotExist, 15..=23) if offer => Some(0x20),
+            (Self::DoesNotExist, 15..=23) => Some(0x10),
+            _ => None,
+        }
+    }
+}
+
+/// The write of a refusal [`AnyConnection::refuse`] has recorded.
+///
+/// Owns what it writes with, so it can be awaited in place or on another
+/// task. On drafts 07-16 the refusal is already queued on the control stream
+/// and this completes at once; the next call that flushes writes it. On
+/// drafts 17-23 it writes REQUEST_ERROR on the request's stream and finishes
+/// it, and dropping it first resets the stream.
+#[must_use = "on drafts 17-23 the refusal is written only when this is awaited"]
+pub struct RefusalWrite {
+    write: Option<BoxedWrite>,
+}
+
+/// The write a [`RefusalWrite`] drives on drafts 17-23.
+type BoxedWrite =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AnyConnectionError>> + Send>>;
+
+impl RefusalWrite {
+    #[allow(dead_code)]
+    fn queued() -> Self {
+        Self { write: None }
+    }
+
+    #[allow(dead_code)]
+    fn on_stream(
+        write: impl std::future::Future<Output = Result<(), AnyConnectionError>> + Send + 'static,
+    ) -> Self {
+        Self { write: Some(Box::pin(write)) }
+    }
+}
+
+impl std::fmt::Debug for RefusalWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefusalWrite").field("on_stream", &self.write.is_some()).finish()
+    }
+}
+
+impl std::future::Future for RefusalWrite {
+    type Output = Result<(), AnyConnectionError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match self.write.as_mut() {
+            None => std::task::Poll::Ready(Ok(())),
+            Some(write) => write.as_mut().poll(cx),
         }
     }
 }
@@ -8125,9 +8246,7 @@ impl AnyConnection {
     /// On drafts 07-10 this is `recv_inbound`, which refuses a FETCH on drafts
     /// 08-10.
     #[allow(unused_variables)]
-    pub async fn recv_inbound_serving_fetch(
-        &mut self,
-    ) -> Result<AnyServedArrival, AnyConnectionError> {
+    pub async fn recv_inbound_serving_fetch(&self) -> Result<AnyServedArrival, AnyConnectionError> {
         #[allow(unused_imports)]
         use moqtap_codec::dispatch::AnyControlMessage;
 
@@ -8482,7 +8601,7 @@ impl AnyConnection {
     /// [`AnyInboundFetch::finish`] after.
     #[allow(unused_variables)]
     pub async fn answer_fetch(
-        &mut self,
+        &self,
         fetch: &mut AnyInboundFetch,
         answer: FetchAnswer,
     ) -> Result<FetchAnswered, AnyConnectionError> {
@@ -8564,7 +8683,7 @@ impl AnyConnection {
         #[allow(unused_variables)]
         let moqt = |n: u64| Ok::<_, AnyConnectionError>(VarInt::from_u64_moqt(n));
 
-        let sent = match (&mut *self, &mut fetch.request) {
+        let sent = match (self, &mut fetch.request) {
             #[cfg(feature = "draft11")]
             (Self::Draft11(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
                 location_ok!(c, request_id, inclusive_end_object(&served, &answer)?)
@@ -8665,6 +8784,409 @@ impl AnyConnection {
         sent.map(|()| FetchAnswered::Served(served))
     }
 
+    /// Refuse a request the peer made, without waiting on the peer.
+    ///
+    /// `why` is mapped to the negotiated draft's code by [`Refusal::code`].
+    /// The endpoint has recorded the refusal when this returns; the returned
+    /// [`RefusalWrite`] says when it is written. A Joining Fetch for a
+    /// subscription this session cannot join is refused with the Invalid
+    /// Joining code whatever `why` asks, as the endpoint accepts no other.
+    ///
+    /// On drafts 07-14 the handle carries only a Request ID, and it is
+    /// answered as the SUBSCRIBE or FETCH the endpoint holds under it;
+    /// draft-07 refuses only a SUBSCRIBE, and an announcement on drafts 08-14
+    /// cannot be refused here. On drafts 15 and 16 REQUEST_ERROR
+    /// answers every kind the endpoint holds under the ID.
+    ///
+    /// # Errors
+    ///
+    /// A refusal the draft has no code for, a code that does not fit a
+    /// varint, a request from another draft, and whatever the endpoint
+    /// refuses. Nothing is sent in any of these cases; on drafts 17-23 the
+    /// dropped request resets its stream.
+    #[allow(unused_variables, unreachable_code)]
+    pub fn refuse(
+        &self,
+        request: AnyInboundRequest,
+        why: Refusal,
+    ) -> Result<RefusalWrite, AnyConnectionError> {
+        #[allow(unused_imports)]
+        use moqtap_codec::varint::VarInt;
+
+        let draft = request.draft();
+        #[allow(unused_variables)]
+        let no_retry = VarInt::from_u64(0).expect("zero fits a varint");
+        let code_for = |offer: bool| {
+            let code = why.code(draft, offer).ok_or_else(|| {
+                AnyConnectionError::facade(format!("refuse: {draft:?} assigns {why:?} no code"))
+            })?;
+            VarInt::from_u64(code)
+                .map_err(|e| AnyConnectionError::facade(format!("error code {code}: {e}")))
+        };
+
+        match (self, request) {
+            #[cfg(feature = "draft07")]
+            (Self::Draft07(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    let id = request_id.into_inner();
+                    let alias = ep
+                        .peer_subscribe(id)
+                        .map(|sub| sub.track_alias)
+                        .ok_or(crate::draft07::endpoint::EndpointError::UnknownSubscribe(id))?;
+                    ep.send_subscribe_error(request_id, code, Vec::new(), alias)
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft08")]
+            (Self::Draft08(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    let id = request_id.into_inner();
+                    match ep.peer_subscribe(id).map(|sub| sub.track_alias) {
+                        Some(alias) => ep.send_subscribe_error(request_id, code, Vec::new(), alias),
+                        None => ep.send_fetch_error(request_id, code, Vec::new()),
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft09")]
+            (Self::Draft09(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    let id = request_id.into_inner();
+                    match ep.peer_subscribe(id).map(|sub| sub.track_alias) {
+                        Some(alias) => ep.send_subscribe_error(request_id, code, Vec::new(), alias),
+                        None => ep.send_fetch_error(request_id, code, Vec::new()),
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft10")]
+            (Self::Draft10(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    let id = request_id.into_inner();
+                    match ep.peer_subscribe(id).map(|sub| sub.track_alias) {
+                        Some(alias) => ep.send_subscribe_error(request_id, code, Vec::new(), alias),
+                        None => ep.send_fetch_error(request_id, code, Vec::new()),
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft11")]
+            (Self::Draft11(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                use crate::draft11::endpoint::EndpointError;
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    let id = request_id.into_inner();
+                    match ep.peer_subscribe(id).map(|sub| sub.track_alias) {
+                        Some(alias) => ep.send_subscribe_error(request_id, code, Vec::new(), alias),
+                        None => match ep.send_fetch_error(request_id, code, Vec::new()) {
+                            Err(err @ EndpointError::WrongJoiningRefusal { required, .. }) => {
+                                match VarInt::from_u64(required) {
+                                    Ok(required) => {
+                                        ep.send_fetch_error(request_id, required, Vec::new())
+                                    }
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            other => other,
+                        },
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft12")]
+            (Self::Draft12(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                use crate::draft12::endpoint::EndpointError;
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    if ep.peer_subscribe(request_id.into_inner()).is_some() {
+                        ep.send_subscribe_error(request_id, code, Vec::new())
+                    } else {
+                        match ep.send_fetch_error(request_id, code, Vec::new()) {
+                            Err(err @ EndpointError::WrongJoiningRefusal { required, .. }) => {
+                                match VarInt::from_u64(required) {
+                                    Ok(required) => {
+                                        ep.send_fetch_error(request_id, required, Vec::new())
+                                    }
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            other => other,
+                        }
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft13")]
+            (Self::Draft13(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                use crate::draft13::endpoint::EndpointError;
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    if ep.peer_subscribe(request_id.into_inner()).is_some() {
+                        ep.send_subscribe_error(request_id, code, Vec::new())
+                    } else {
+                        match ep.send_fetch_error(request_id, code, Vec::new()) {
+                            Err(err @ EndpointError::WrongJoiningRefusal { required, .. }) => {
+                                match VarInt::from_u64(required) {
+                                    Ok(required) => {
+                                        ep.send_fetch_error(request_id, required, Vec::new())
+                                    }
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            other => other,
+                        }
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft14")]
+            (Self::Draft14(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                use crate::draft14::endpoint::EndpointError;
+                let code = code_for(false)?;
+                c.queue(|ep| {
+                    if ep.peer_subscribe(request_id.into_inner()).is_some() {
+                        ep.send_subscribe_error(request_id, code, Vec::new())
+                    } else {
+                        match ep.send_fetch_error(request_id, code, Vec::new()) {
+                            Err(err @ EndpointError::WrongJoiningRefusal { required, .. }) => {
+                                match VarInt::from_u64(required) {
+                                    Ok(required) => {
+                                        ep.send_fetch_error(request_id, required, Vec::new())
+                                    }
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            other => other,
+                        }
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft15")]
+            (Self::Draft15(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                use crate::draft15::endpoint::EndpointError;
+                let (code, offer_code) = (code_for(false)?, code_for(true)?);
+                c.queue(|ep| {
+                    if ep.peer_offers(request_id.into_inner()) {
+                        match ep.send_publish_error(request_id, offer_code, Vec::new()) {
+                            Err(EndpointError::UnknownRequest(_)) => {
+                                ep.send_request_error(request_id, offer_code, Vec::new())
+                            }
+                            other => other,
+                        }
+                    } else {
+                        match ep.send_request_error(request_id, code, Vec::new()) {
+                            Err(err @ EndpointError::WrongJoiningRefusal { required, .. }) => {
+                                match VarInt::from_u64(required) {
+                                    Ok(required) => {
+                                        ep.send_request_error(request_id, required, Vec::new())
+                                    }
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            other => other,
+                        }
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft16")]
+            (Self::Draft16(c), AnyInboundRequest::ControlPlane { request_id, .. }) => {
+                use crate::draft16::endpoint::EndpointError;
+                let (code, offer_code) = (code_for(false)?, code_for(true)?);
+                c.queue(|ep| {
+                    if ep.peer_offers(request_id.into_inner()) {
+                        match ep.send_publish_error(request_id, offer_code, no_retry, Vec::new()) {
+                            Err(EndpointError::UnknownRequest(_)) => {
+                                ep.send_request_error(request_id, offer_code, no_retry, Vec::new())
+                            }
+                            other => other,
+                        }
+                    } else {
+                        match ep.send_request_error(request_id, code, no_retry, Vec::new()) {
+                            Err(err @ EndpointError::WrongJoiningRefusal { required, .. }) => {
+                                match VarInt::from_u64(required) {
+                                    Ok(required) => ep.send_request_error(
+                                        request_id,
+                                        required,
+                                        no_retry,
+                                        Vec::new(),
+                                    ),
+                                    Err(_) => Err(err),
+                                }
+                            }
+                            other => other,
+                        }
+                    }
+                })?;
+                Ok(RefusalWrite::queued())
+            }
+            #[cfg(feature = "draft17")]
+            (Self::Draft17(c), AnyInboundRequest::Draft17(s)) => {
+                use crate::draft17::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft17::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[cfg(feature = "draft18")]
+            (Self::Draft18(c), AnyInboundRequest::Draft18(s)) => {
+                use crate::draft18::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft18::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                    redirect: None,
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[cfg(feature = "draft19")]
+            (Self::Draft19(c), AnyInboundRequest::Draft19(s)) => {
+                use crate::draft19::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft19::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                    redirect: None,
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[cfg(feature = "draft20")]
+            (Self::Draft20(c), AnyInboundRequest::Draft20(s)) => {
+                use crate::draft20::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft20::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                    redirect: None,
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[cfg(feature = "draft21")]
+            (Self::Draft21(c), AnyInboundRequest::Draft21(s)) => {
+                use crate::draft21::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft21::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                    redirect: None,
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[cfg(feature = "draft22")]
+            (Self::Draft22(c), AnyInboundRequest::Draft22(s)) => {
+                use crate::draft22::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft22::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                    redirect: None,
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[cfg(feature = "draft23")]
+            (Self::Draft23(c), AnyInboundRequest::Draft23(s)) => {
+                use crate::draft23::connection::RequestKind;
+                let offer =
+                    matches!(s.kind(), RequestKind::Publish | RequestKind::PublishNamespace);
+                let error = moqtap_codec::draft23::message::RequestError {
+                    error_code: code_for(offer)?,
+                    retry_interval: no_retry,
+                    reason_phrase: Vec::new(),
+                    error_details: Vec::new(),
+                };
+                let write = c.refuse_request(s, error)?;
+                Ok(RefusalWrite::on_stream(
+                    async move { write.await.map_err(AnyConnectionError::from) },
+                ))
+            }
+            #[allow(unreachable_patterns)]
+            (connection, request) => Err(AnyConnectionError::facade(format!(
+                "refuse: a draft {:?} request cannot be refused on a draft {:?} connection",
+                request.draft(),
+                connection.draft(),
+            ))),
+        }
+    }
+
+    /// Raise the peer's request ceiling to `ceiling`: MAX_SUBSCRIBE_ID on
+    /// drafts 07-10, MAX_REQUEST_ID on drafts 11-16.
+    ///
+    /// # Errors
+    ///
+    /// The endpoint refuses a ceiling that does not increase, and nothing is
+    /// written. Drafts 17-23 have no request ceiling to raise, and this
+    /// returns an error without sending anything.
+    #[allow(unused_variables)]
+    pub async fn grant_requests(
+        &self,
+        ceiling: moqtap_codec::varint::VarInt,
+    ) -> Result<(), AnyConnectionError> {
+        match self {
+            #[cfg(feature = "draft07")]
+            Self::Draft07(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft08")]
+            Self::Draft08(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft09")]
+            Self::Draft09(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft10")]
+            Self::Draft10(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft11")]
+            Self::Draft11(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft12")]
+            Self::Draft12(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft13")]
+            Self::Draft13(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft14")]
+            Self::Draft14(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft15")]
+            Self::Draft15(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[cfg(feature = "draft16")]
+            Self::Draft16(c) => c.grant_requests(ceiling).await.map_err(AnyConnectionError::from),
+            #[allow(unreachable_patterns)]
+            other => Err(AnyConnectionError::facade(format!(
+                "grant_requests: draft {:?} has no request ceiling",
+                other.draft()
+            ))),
+        }
+    }
+
     /// Refuse a peer's FETCH with FETCH_ERROR (drafts 11-14) or REQUEST_ERROR
     /// (drafts 15-23), under the code [`FetchRefusal::code`] gives for the
     /// draft. On drafts 17-23 the request stream is then finished.
@@ -8676,7 +9198,7 @@ impl AnyConnection {
     /// code but [`FetchRefusal::InvalidJoining`]'s. Nothing is sent either way.
     #[allow(unused_variables)]
     pub async fn refuse_fetch(
-        &mut self,
+        &self,
         fetch: &mut AnyInboundFetch,
         refusal: FetchRefusal,
         reason: &[u8],

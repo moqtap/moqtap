@@ -23,6 +23,9 @@ use quinn::{Endpoint, ServerConfig};
 use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+pub mod drafts;
+pub mod peer;
+
 // -- which draft's framed streams the harness uses ---------------------------
 //
 // The harness frames the *server* side of the loopback, and the draft it has
@@ -380,6 +383,16 @@ pub fn init_crypto() {
 /// with a self-signed cert for `localhost`. Returns the endpoint and
 /// its bound address — pass `addr.to_string()` to `Connection::connect`.
 pub fn spawn_server(alpn: &[&[u8]]) -> (Endpoint, SocketAddr) {
+    spawn_server_with(alpn, None)
+}
+
+/// [`spawn_server`] whose connections give each peer stream `window` bytes of
+/// receive credit, so a client write blocks until the server reads.
+pub fn spawn_server_with_window(alpn: &[&[u8]], window: u32) -> (Endpoint, SocketAddr) {
+    spawn_server_with(alpn, Some(window))
+}
+
+fn spawn_server_with(alpn: &[&[u8]], window: Option<u32>) -> (Endpoint, SocketAddr) {
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("keypair");
     let params = CertificateParams::new(vec!["localhost".into()]).expect("params");
     let cert = params.self_signed(&key_pair).expect("self-sign");
@@ -395,7 +408,12 @@ pub fn spawn_server(alpn: &[&[u8]]) -> (Endpoint, SocketAddr) {
     let server_crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto).expect("quic crypto");
 
-    let server_config = ServerConfig::with_crypto(Arc::new(server_crypto));
+    let mut server_config = ServerConfig::with_crypto(Arc::new(server_crypto));
+    if let Some(window) = window {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(window));
+        server_config.transport_config(Arc::new(transport));
+    }
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let endpoint = Endpoint::server(server_config, bind).expect("bind server");
     let addr = endpoint.local_addr().expect("local_addr");

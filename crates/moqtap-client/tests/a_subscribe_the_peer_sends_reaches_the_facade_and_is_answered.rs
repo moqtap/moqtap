@@ -338,7 +338,7 @@ macro_rules! control_stream_gate {
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
                 )
@@ -677,7 +677,7 @@ macro_rules! request_stream_gate {
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
                 )

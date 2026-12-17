@@ -155,7 +155,7 @@ macro_rules! nested_property_closes_the_session {
                     }
                 });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 

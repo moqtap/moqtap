@@ -178,7 +178,7 @@ async fn a_mismatched_parameter_length_closes_the_quic_connection() {
         }
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     let err = conn

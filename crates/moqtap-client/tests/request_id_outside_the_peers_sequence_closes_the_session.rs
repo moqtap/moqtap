@@ -222,7 +222,7 @@ macro_rules! wrong_request_id_gates {
                     expect_close(server, vec![request], "wrong parity").await
                 });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 
@@ -285,7 +285,7 @@ macro_rules! wrong_request_id_gates {
                     expect_close(server, vec![first, repeat], $repeat_reason).await
                 });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 

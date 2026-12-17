@@ -176,7 +176,7 @@ impl TransportClose {
 /// crate matches on these internally, where the attribute does not apply;
 /// downstream code that matches needs a `_` arm, which is the trade being made
 /// deliberately.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransportError {
     /// Connection-level error (e.g., peer closed, timeout).
@@ -358,6 +358,34 @@ impl Transport {
         sampled(&self.quinn_connection().stats())
     }
 
+    /// A second handle on the same session.
+    #[cfg(any(
+        feature = "draft07",
+        feature = "draft08",
+        feature = "draft09",
+        feature = "draft10",
+        feature = "draft11",
+        feature = "draft12",
+        feature = "draft13",
+        feature = "draft14",
+        feature = "draft15",
+        feature = "draft16",
+        feature = "draft17",
+        feature = "draft18",
+        feature = "draft19",
+        feature = "draft20",
+        feature = "draft21",
+        feature = "draft22",
+        feature = "draft23",
+    ))]
+    pub(crate) fn clone_handle(&self) -> Transport {
+        match self {
+            Transport::Quic(t) => Transport::Quic(t.clone()),
+            #[cfg(feature = "webtransport")]
+            Transport::WebTransport(t) => Transport::WebTransport(t.clone()),
+        }
+    }
+
     /// A handle on the quinn connection under either transport.
     pub(crate) fn quinn_connection(&self) -> quinn::Connection {
         match self {
@@ -455,6 +483,27 @@ impl SendStream {
             SendStream::Quic(s) => s.write_all(buf).await.map_err(TransportError::from),
             #[cfg(feature = "webtransport")]
             SendStream::WebTransport(s) => s.write_all(buf).await,
+        }
+    }
+
+    /// Offer the front of `buf` to the stream, returning how many bytes it
+    /// took.
+    ///
+    /// Cancel-safe: nothing is written unless `Ready(Ok(n))` says so. On
+    /// `Pending` the stream keeps the waker in `cx` and no other, so the last
+    /// poll owns the wake-up. Fails with [`TransportError::Stopped`] carrying
+    /// the peer's code once it sent `STOP_SENDING`.
+    pub fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<Result<usize, TransportError>> {
+        match self {
+            SendStream::Quic(s) => {
+                std::pin::Pin::new(s).poll_write(cx, buf).map_err(TransportError::from)
+            }
+            #[cfg(feature = "webtransport")]
+            SendStream::WebTransport(s) => s.poll_write(cx, buf),
         }
     }
 
@@ -791,7 +840,18 @@ mod tests {
 
     /// A released receive half sends no `STOP_SENDING` on WebTransport, where
     /// the drop it replaces would stop with a raw QUIC code 0.
-    #[cfg(feature = "webtransport")]
+    #[cfg(all(
+        feature = "webtransport",
+        any(
+            feature = "draft17",
+            feature = "draft18",
+            feature = "draft19",
+            feature = "draft20",
+            feature = "draft21",
+            feature = "draft22",
+            feature = "draft23",
+        )
+    ))]
     #[tokio::test]
     async fn a_released_webtransport_stream_is_not_stopped() {
         use super::webtransport::WebTransportTransport;

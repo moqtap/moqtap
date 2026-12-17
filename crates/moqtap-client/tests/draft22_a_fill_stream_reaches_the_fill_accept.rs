@@ -186,7 +186,7 @@ async fn serve(server: quinn::Endpoint, first: First) {
 /// Connect, subscribe with a fill, and read the SUBSCRIBE_OK. Returns the
 /// subscription's Request ID.
 async fn subscribed(addr: std::net::SocketAddr) -> (Connection, u64) {
-    let mut conn =
+    let conn =
         tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), client_config()))
             .await
             .expect("connect did not finish")
@@ -278,7 +278,7 @@ async fn a_fill_stream_reset_before_its_header_reaches_the_fill_accept_as_the_re
     common::init_crypto();
     let (endpoint, addr) = common::spawn_server(&[DraftVersion::Draft22.quic_alpn()]);
     let peer = tokio::spawn(serve(endpoint, First::FailedFill));
-    let (mut conn, _) = subscribed(addr).await;
+    let (conn, _) = subscribed(addr).await;
 
     match tokio::time::timeout(PATIENCE, conn.accept_fill_stream())
         .await

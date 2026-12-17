@@ -112,7 +112,7 @@ macro_rules! track_status_answer_wire_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(async move { one_exchange(server).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
                 conn.recv_and_dispatch().await.expect("the peer's request");

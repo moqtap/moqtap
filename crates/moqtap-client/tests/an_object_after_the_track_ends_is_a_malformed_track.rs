@@ -308,7 +308,7 @@ macro_rules! past_the_end_gates {
 
             /// Connect, subscribe, and read the answer that carries the alias.
             async fn subscribed(addr: &str) -> Connection {
-                let mut conn =
+                let conn =
                     tokio::time::timeout(PATIENCE, Connection::connect(addr, client_config()))
                         .await
                         .expect("connect did not finish")
@@ -423,7 +423,7 @@ macro_rules! past_the_end_gates {
                     )
                 );
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::ObjectPastFinalObject),
                     "an application that missed the error should still be able to learn why \
                      the subscription ended"
@@ -527,7 +527,7 @@ macro_rules! past_the_end_gates {
                     "an Object below the track's final Object is not one the condition names",
                 );
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     None,
                     "nothing about this track is malformed"
                 );

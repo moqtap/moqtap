@@ -79,12 +79,12 @@ async fn subgroup_stream_round_trip_emits_observer_events() {
         let _ = quic.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), default_client_config())
+    let conn = Connection::connect(&addr.to_string(), default_client_config())
         .await
         .expect("client connect");
 
     let recorder = Recorder::new();
-    conn.set_observer(Box::new(recorder.clone()));
+    conn.set_observer(Arc::new(recorder.clone()));
 
     let header = AnySubgroupHeader::Draft14(SubgroupHeader {
         stream_type: SubgroupStreamType::from_flags(false, false, false, false),
@@ -161,11 +161,11 @@ async fn datagram_send_delivers_to_server_and_emits_event() {
         let _ = quic.closed().await;
     });
 
-    let mut conn = Connection::connect(&addr.to_string(), default_client_config())
+    let conn = Connection::connect(&addr.to_string(), default_client_config())
         .await
         .expect("client connect");
     let recorder = Recorder::new();
-    conn.set_observer(Box::new(recorder.clone()));
+    conn.set_observer(Arc::new(recorder.clone()));
 
     let header = AnyDatagramHeader::Draft14(DatagramObject {
         datagram_type: DatagramType::payload(true, false, false),

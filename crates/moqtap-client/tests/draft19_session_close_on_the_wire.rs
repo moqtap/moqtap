@@ -129,7 +129,7 @@ async fn a_control_stream_violation_closes_the_quic_connection() {
 
     let config = ClientConfig::new(DraftVersion::Draft19, TransportType::Quic)
         .with_skip_cert_verification(true);
-    let mut conn = Connection::connect(&addr.to_string(), config).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config).await.expect("client connect");
 
     // Reading the REQUEST_UPDATE is what raises the violation. The error is
     // expected; the close it triggers is what the peer above asserts on.
@@ -233,7 +233,7 @@ async fn a_decoder_bound_violation_closes_the_quic_connection() {
 
     let config = ClientConfig::new(DraftVersion::Draft19, TransportType::Quic)
         .with_skip_cert_verification(true);
-    let mut conn = Connection::connect(&addr.to_string(), config).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config).await.expect("client connect");
 
     let err =
         conn.recv_and_dispatch().await.expect_err("a 9,000-byte New Session URI must be refused");

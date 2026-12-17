@@ -398,7 +398,7 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
     let (endpoint, addr) = common::spawn_server(&[DraftVersion::Draft23.quic_alpn()]);
     let peer = tokio::spawn(serve_three_fills(endpoint));
 
-    let mut conn =
+    let conn =
         tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), client_config()))
             .await
             .expect("connect did not finish")
@@ -425,7 +425,7 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
     assert!(matches!(answer, ControlMessage::SubscribeOk(_)));
 
     assert_eq!(
-        conn.endpoint().fill_group_order(request_id),
+        conn.with_endpoint(|ep| ep.fill_group_order(request_id)),
         Some(GroupOrder::Ascending),
         "no GROUP_ORDER in either scope, so Section 9.19.8's FETCH default stands"
     );
@@ -490,7 +490,7 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
         .await
         .expect("the end of the stream never arrived");
     assert!(end.is_err(), "the FIN is the end of the fill and there is nothing after it");
-    conn.endpoint_mut().on_fill_stream_ended(request_id);
+    conn.with_endpoint_mut(|ep| ep.on_fill_stream_ended(request_id));
 
     // ── the second fill fetch stream, on the same subscription ──
     let (header, mut second_fill) = tokio::time::timeout(PATIENCE, conn.accept_fill_stream())
@@ -502,7 +502,7 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
         request_id.into_inner(),
         "each fill fetch stream carries the subscription's Request ID, so both carry this one"
     );
-    assert_eq!(conn.endpoint().fill_streams_opened(request_id), 2);
+    assert_eq!(conn.with_endpoint(|ep| ep.fill_streams_opened(request_id)), 2);
 
     let (sixth, payload) = read_one(&mut second_fill).await;
     assert_eq!(
@@ -523,7 +523,7 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
         "Subgroup ID mode 0b00 is 'Subgroup ID is zero', not 'the prior Object's'"
     );
     assert_eq!(seventh.publisher_priority, Some(64));
-    conn.endpoint_mut().on_fill_stream_ended(request_id);
+    conn.with_endpoint_mut(|ep| ep.on_fill_stream_ended(request_id));
 
     // ── the third, which fails ──
     let (_, mut failed) = tokio::time::timeout(PATIENCE, conn.accept_fill_stream())
@@ -539,10 +539,10 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
         Some(FILL_FAILED),
         "Section 3.4.1: 'the publisher signals a fill failure by resetting the stream'"
     );
-    conn.endpoint_mut().on_fill_stream_ended(request_id);
+    conn.with_endpoint_mut(|ep| ep.on_fill_stream_ended(request_id));
 
-    assert_eq!(conn.endpoint().fill_streams_opened(request_id), 3);
-    assert_eq!(conn.endpoint().open_fill_streams(request_id), 0);
+    assert_eq!(conn.with_endpoint(|ep| ep.fill_streams_opened(request_id)), 3);
+    assert_eq!(conn.with_endpoint(|ep| ep.open_fill_streams(request_id)), 0);
 
     // ── and the subscription noticed none of it ──
     let notify = tokio::time::timeout(PATIENCE, conn.recv_on_request_stream(&mut request))
@@ -551,7 +551,7 @@ async fn objects_on_a_fill_stream_resolve_where_the_deltas_put_them() {
         .expect("a message on a subscription whose fill was reset is still read");
     assert!(matches!(notify, ControlMessage::PublishStateNotify(_)));
     assert_eq!(
-        conn.endpoint().active_subscription_count(),
+        conn.with_endpoint(|ep| ep.active_subscription_count()),
         1,
         "Section 3.4.1: resetting a fill fetch stream 'does not affect the subscription'"
     );
@@ -572,7 +572,7 @@ async fn a_nested_group_order_is_the_order_the_fill_stream_is_read_in() {
     let (endpoint, addr) = common::spawn_server(&[DraftVersion::Draft23.quic_alpn()]);
     let peer = tokio::spawn(serve_descending_fill(endpoint));
 
-    let mut conn =
+    let conn =
         tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), client_config()))
             .await
             .expect("connect did not finish")
@@ -596,7 +596,7 @@ async fn a_nested_group_order_is_the_order_the_fill_stream_is_read_in() {
         .expect("read SUBSCRIBE_OK");
     assert!(matches!(answer, ControlMessage::SubscribeOk(_)));
     assert_eq!(
-        conn.endpoint().fill_group_order(request_id),
+        conn.with_endpoint(|ep| ep.fill_group_order(request_id)),
         Some(GroupOrder::Descending),
         "the order was resolved from the parameters the SUBSCRIBE carried"
     );

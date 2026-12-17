@@ -141,7 +141,7 @@ macro_rules! fetch_answer_wire_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(async move { one_exchange(server, standalone()).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
                 conn.recv_and_dispatch().await.expect("the peer's FETCH");
@@ -166,7 +166,7 @@ macro_rules! fetch_answer_wire_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(async move { one_exchange(server, joins_nothing()).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
                 conn.recv_and_dispatch().await.expect("the peer's Joining Fetch");

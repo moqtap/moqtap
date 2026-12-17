@@ -248,7 +248,7 @@ macro_rules! duplicate_alias_wire_gate {
 
                 let peer = tokio::spawn(async move { expect_close(server).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 
@@ -293,16 +293,16 @@ macro_rules! duplicate_alias_wire_gate {
 
                 let peer = tokio::spawn(async move { expect_close_after_publish(server).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 
                 conn.recv_and_dispatch().await.expect("the peer's PUBLISH");
                 assert_eq!(
-                    conn.endpoint()
+                    conn.with_endpoint(|ep| ep
                         .pending_publish(v(PEERS_FIRST))
                         .expect("the offer that arrived over QUIC must be on record")
-                        .track_alias,
+                        .track_alias),
                     v(ALIAS),
                     "the record should carry the alias that arrived on the wire"
                 );
@@ -344,16 +344,16 @@ macro_rules! duplicate_alias_wire_gate {
 
                 let peer = tokio::spawn(async move { expect_refusal(server).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 
                 conn.recv_and_dispatch().await.expect("the peer's PUBLISH");
                 assert_eq!(
-                    conn.endpoint()
+                    conn.with_endpoint(|ep| ep
                         .pending_publish(v(PEERS_FIRST))
                         .expect("the offer that arrived over QUIC must be on record")
-                        .track_alias,
+                        .track_alias),
                     v(ALIAS),
                     "the record should carry the alias that arrived on the wire"
                 );

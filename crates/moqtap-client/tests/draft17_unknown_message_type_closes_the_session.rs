@@ -145,7 +145,7 @@ async fn an_unassigned_control_message_type_closes_the_quic_connection() {
         }
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     let err = conn.recv_control().await.expect_err("an unassigned message type must be refused");

@@ -650,7 +650,7 @@ async fn a_refused_control_message_reaches_the_observer() {
     for draft in compiled_drafts() {
         let (transport, peer) = start(draft, Peer::RefuseLater).await;
         let events = Arc::new(Collect::default());
-        let mut conn = tokio::time::timeout(
+        let conn = tokio::time::timeout(
             PATIENCE,
             AnyConnection::adopt_observed(transport, config(draft), events.clone()),
         )
@@ -715,7 +715,7 @@ async fn a_repeated_goaway_is_reported_as_received_then_refused() {
     for draft in compiled_drafts() {
         let (transport, peer) = start(draft, Peer::GoAwayTwice).await;
         let events = Arc::new(Collect::default());
-        let mut conn = adopted(draft, transport, &events).await;
+        let conn = adopted(draft, transport, &events).await;
         tokio::time::timeout(PATIENCE, conn.recv_and_dispatch())
             .await
             .unwrap_or_else(|_| panic!("{draft:?}: the first GOAWAY never arrived"))
@@ -748,7 +748,7 @@ async fn a_track_status_answer_refused_after_its_decode_is_reported_as_received(
     let draft = DraftVersion::Draft15;
     let (transport, peer) = start(draft, Peer::GroupOrderOutOfRange).await;
     let events = Arc::new(Collect::default());
-    let mut conn = adopted(draft, transport, &events).await;
+    let conn = adopted(draft, transport, &events).await;
     let mut request = conn
         .track_status(TrackNamespace(vec![b"status".to_vec()]), b"t".to_vec())
         .await
@@ -776,7 +776,7 @@ async fn a_request_ok_refused_after_its_decode_is_reported_as_received() {
     let draft = DraftVersion::Draft23;
     let (transport, peer) = start(draft, Peer::TrackPropertiesOnRequestOk).await;
     let events = Arc::new(Collect::default());
-    let mut conn = adopted(draft, transport, &events).await;
+    let conn = adopted(draft, transport, &events).await;
     let mut request = conn
         .subscribe_namespace(TrackNamespace(vec![b"properties".to_vec()]))
         .await
@@ -802,11 +802,10 @@ async fn a_peer_close_is_read_with_its_code() {
     common::init_crypto();
     for draft in compiled_drafts() {
         let (transport, peer) = start(draft, Peer::Close(0x1234)).await;
-        let mut conn =
-            tokio::time::timeout(PATIENCE, AnyConnection::adopt(transport, config(draft)))
-                .await
-                .unwrap_or_else(|_| panic!("{draft:?}: adopt did not finish"))
-                .unwrap_or_else(|e| panic!("{draft:?}: adopt failed: {e}"));
+        let conn = tokio::time::timeout(PATIENCE, AnyConnection::adopt(transport, config(draft)))
+            .await
+            .unwrap_or_else(|_| panic!("{draft:?}: adopt did not finish"))
+            .unwrap_or_else(|e| panic!("{draft:?}: adopt failed: {e}"));
         assert_eq!(conn.transport_close(), None, "{draft:?}: still open");
         let _ = tokio::time::timeout(PATIENCE, conn.recv_and_dispatch()).await;
         let close = conn.transport_close().unwrap_or_else(|| panic!("{draft:?}: no close"));
@@ -982,7 +981,7 @@ async fn a_refused_answer_on_a_request_stream_closes_the_session() {
     for draft in request_stream_drafts() {
         let (transport, peer) = start(draft, Peer::AnswerBi).await;
         let events = Arc::new(Collect::default());
-        let mut conn = adopted(draft, transport, &events).await;
+        let conn = adopted(draft, transport, &events).await;
         let mut request = conn
             .subscribe_namespace(TrackNamespace(vec![b"refused".to_vec()]))
             .await

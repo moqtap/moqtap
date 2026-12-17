@@ -369,7 +369,7 @@ macro_rules! message_gates {
                 let served = tokio::spawn(peer(endpoint, traffic, fetching));
                 let config: ClientConfig =
                     crate::gap_config!($cfg, DraftVersion::$version, setup_parameters());
-                let mut conn =
+                let conn =
                     tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), config))
                         .await
                         .expect("connect did not finish")
@@ -408,7 +408,7 @@ macro_rules! message_gates {
                 assert_malformed_track(&err);
                 assert!(!seen.closed, "the error closed the session");
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::$condition)
                 );
                 assert_eq!(seen.unsubscribed, vec![seen.subscribed], "not unsubscribed from");
@@ -427,7 +427,7 @@ macro_rules! message_gates {
             }
 
             crate::gap_late_gates!($draft $late);
-            crate::gap_stream_gate!($stream);
+            crate::gap_stream_gate!($draft $stream);
 
             /// Two fetch Objects in Group 5 with Prior Group ID Gap 2 and 3,
             /// on one fetch stream. draft-12 Section 10.1 and
@@ -439,7 +439,7 @@ macro_rules! message_gates {
             /// Group ID Gap".
             #[tokio::test]
             async fn a_gap_fetch_stream_withdraws_from_the_track() {
-                let (mut conn, served) = subscribed(Traffic::Fetch, true).await;
+                let (conn, served) = subscribed(Traffic::Fetch, true).await;
                 let mine = crate::gap_fetch!($fetch, conn, namespace(), TRACK)
                     .await
                     .expect("fetch the track this session is also subscribed to");
@@ -455,7 +455,7 @@ macro_rules! message_gates {
                 assert!(!conn.withdraw_for_data_stream(&err).await, "the error names no track");
                 assert!(conn.withdraw_for_fetch_stream(&header, &err).await);
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::$condition)
                 );
                 let seen =
@@ -565,7 +565,7 @@ macro_rules! gap_late_gates {
                 "expected a block that does not parse, got {err:?}"
             );
             assert!(!seen.closed, "the error closed the session");
-            assert_eq!(conn.endpoint().malformed_track(&namespace(), TRACK), None);
+            assert_eq!(conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)), None);
             assert!(seen.unsubscribed.is_empty(), "unsubscribed over a silent condition");
         }
     };
@@ -577,7 +577,7 @@ macro_rules! gap_late_gates {
             assert_malformed_track(&err);
             assert!(!seen.closed, "the error closed the session");
             assert_eq!(
-                conn.endpoint().malformed_track(&namespace(), TRACK),
+                conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                 Some(MalformedTrackCondition::PriorGap)
             );
             assert_eq!(seen.unsubscribed, vec![seen.subscribed], "not unsubscribed from");
@@ -586,7 +586,7 @@ macro_rules! gap_late_gates {
         #[tokio::test]
         async fn a_gap_datagram_also_cancels_a_fetch_for_the_track() {
             let traffic = Traffic::Datagram(gap_datagram(PRIOR_GROUP_ID_GAP));
-            let (mut conn, served) = subscribed(traffic, true).await;
+            let (conn, served) = subscribed(traffic, true).await;
             let mine = $crate::gap_fetch!($fetch, conn, namespace(), TRACK)
                 .await
                 .expect("fetch the track this session is also subscribed to");
@@ -618,7 +618,7 @@ macro_rules! gap_late_gates {
             );
             assert!(!seen.closed, "the error closed the session");
             assert_eq!(
-                conn.endpoint().malformed_track(&namespace(), TRACK),
+                conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                 Some(MalformedTrackCondition::MalformedPropertyBlock)
             );
             assert_eq!(seen.unsubscribed, vec![seen.subscribed], "not unsubscribed from");
@@ -696,8 +696,8 @@ macro_rules! gap_fetch {
 /// `a_prior_group_id_gap_fault_is_a_malformed_track.rs`.
 #[macro_export]
 macro_rules! gap_stream_gate {
-    (none) => {};
-    ($stream:tt) => {
+    ($draft:ident none) => {};
+    ($draft:ident $stream:tt) => {
         #[tokio::test]
         async fn a_gap_subgroup_stream_withdraws_from_the_track() {
             let (conn, served) = subscribed(Traffic::Stream, false).await;
@@ -715,7 +715,7 @@ macro_rules! gap_stream_gate {
             assert!(!conn.withdraw_for_data_stream(&err).await, "the error names no track");
             assert!(conn.withdraw_for_subgroup_stream(&header, &err).await);
             assert_eq!(
-                conn.endpoint().malformed_track(&namespace(), TRACK),
+                conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                 Some(MalformedTrackCondition::PriorGap)
             );
             let seen =
@@ -1237,7 +1237,7 @@ macro_rules! cancel_gates {
                 let peer = tokio::spawn(serve(endpoint, traffic, fetch));
                 let config = ClientConfig::new(DraftVersion::$version, TransportType::Quic)
                     .with_skip_cert_verification(true);
-                let mut conn =
+                let conn =
                     tokio::time::timeout(PATIENCE, Connection::connect(&addr.to_string(), config))
                         .await
                         .expect("connect did not finish")
@@ -1260,7 +1260,7 @@ macro_rules! cancel_gates {
 
             async fn still_active(conn: &Connection) {
                 tokio::time::sleep(BRIEF).await;
-                assert_eq!(conn.endpoint().session_state(), SessionState::Active);
+                assert_eq!(conn.with_endpoint(|ep| ep.session_state()), SessionState::Active);
             }
 
             fn assert_gap_datagram(err: &ConnectionError) {
@@ -1288,7 +1288,7 @@ macro_rules! cancel_gates {
                 assert!(!conn.close_for_data_stream(&err), "the error closed the session");
                 assert_eq!(conn.requests_to_cancel(&err), vec![request.request_id()]);
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::PriorGap)
                 );
                 still_active(&conn).await;
@@ -1308,7 +1308,7 @@ macro_rules! cancel_gates {
             /// for the same track is named beside the subscription.
             #[tokio::test]
             async fn a_gap_datagram_names_a_fetch_for_the_track_as_well() {
-                let (mut conn, request, _peer) = subscribed(Traffic::GapDatagram).await;
+                let (conn, request, _peer) = subscribed(Traffic::GapDatagram).await;
                 let fetch = tokio::time::timeout(
                     PATIENCE,
                     crate::gap_fetch!($fetch, conn, namespace(), TRACK),
@@ -1347,7 +1347,7 @@ macro_rules! cancel_gates {
                     vec![request.request_id()]
                 );
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::PriorGap)
                 );
                 still_active(&conn).await;
@@ -1369,7 +1369,7 @@ macro_rules! cancel_gates {
                 assert!(!conn.close_for_data_stream(&err), "the error closed the session");
                 assert_eq!(conn.requests_to_cancel(&err), vec![request.request_id()]);
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::MalformedPropertyBlock)
                 );
                 still_active(&conn).await;
@@ -1381,7 +1381,7 @@ macro_rules! cancel_gates {
             /// SUBSCRIBE are both for the track, so both are named.
             #[tokio::test]
             async fn a_gap_fetch_stream_names_the_requests_to_cancel() {
-                let (mut conn, request, _peer, name_fetch) = subscribed_with(Traffic::Fetch).await;
+                let (conn, request, _peer, name_fetch) = subscribed_with(Traffic::Fetch).await;
                 let fetch = tokio::time::timeout(
                     PATIENCE,
                     crate::gap_fetch!($fetch, conn, namespace(), TRACK),
@@ -1414,7 +1414,7 @@ macro_rules! cancel_gates {
                 expected.sort_unstable_by_key(|id| id.into_inner());
                 assert_eq!(conn.requests_to_cancel_for_fetch_stream(&header, &err), expected);
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::PriorGap)
                 );
                 still_active(&conn).await;

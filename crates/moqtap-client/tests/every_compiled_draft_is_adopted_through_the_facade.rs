@@ -274,7 +274,7 @@ async fn adopt_accepts_every_compiled_draft_and_reports_its_version() {
             continue;
         }
 
-        let mut conn = match adopted {
+        let conn = match adopted {
             Ok(conn) => conn,
             Err(err) if err.message().contains("not enabled in this build") => panic!(
                 "{draft:?} is compiled into this build and adopt refused it as not enabled: \

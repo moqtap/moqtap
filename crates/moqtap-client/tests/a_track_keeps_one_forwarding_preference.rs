@@ -223,7 +223,7 @@ macro_rules! forwarding_preference_gate {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(mixing_peer(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )
@@ -303,7 +303,7 @@ macro_rules! forwarding_preference_gate {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(binding_peer(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )

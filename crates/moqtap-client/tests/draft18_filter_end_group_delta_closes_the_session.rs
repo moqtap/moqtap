@@ -176,7 +176,7 @@ async fn an_end_group_delta_past_the_range_closes_the_quic_connection() {
         }
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     let err = conn.recv_control().await.expect_err("an unrepresentable end must be refused");

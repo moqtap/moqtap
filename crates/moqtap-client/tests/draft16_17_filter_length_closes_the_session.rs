@@ -145,7 +145,7 @@ async fn draft16_answers_the_malformation_with_protocol_violation() {
         }
     });
 
-    let mut conn = Connection::connect(
+    let conn = Connection::connect(
         &addr.to_string(),
         ClientConfig::new(DraftVersion::Draft16, TransportType::Quic)
             .with_skip_cert_verification(true),
@@ -237,7 +237,7 @@ async fn draft17_answers_the_malformation_with_a_key_value_formatting_error() {
         }
     });
 
-    let mut conn = Connection::connect(
+    let conn = Connection::connect(
         &addr.to_string(),
         ClientConfig::new(DraftVersion::Draft17, TransportType::Quic)
             .with_skip_cert_verification(true),

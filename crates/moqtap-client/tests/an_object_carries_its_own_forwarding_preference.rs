@@ -330,7 +330,7 @@ macro_rules! object_forwarding_preference_gate {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint, send_objects));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )

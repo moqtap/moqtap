@@ -124,10 +124,10 @@ async fn a_track_status_answer_with_group_order_outside_its_range_closes_the_ses
         offending
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
     let refusals = Arc::new(Mutex::new(Vec::new()));
-    conn.set_observer(Box::new(Refusals(refusals.clone())));
+    conn.set_observer(Arc::new(Refusals(refusals.clone())));
     conn.track_status(TrackNamespace(vec![b"ns".to_vec()]), b"t".to_vec(), Vec::new())
         .await
         .expect("send TRACK_STATUS");
@@ -195,7 +195,7 @@ async fn a_subscribe_update_answer_carries_group_order_unchecked() {
         let _ = tokio::time::timeout(PATIENCE, conn.closed()).await;
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
     let subscription = conn
         .subscribe(TrackNamespace(vec![b"ns".to_vec()]), b"t".to_vec(), Vec::new())
@@ -262,7 +262,7 @@ async fn an_answer_to_the_peers_track_status_with_group_order_outside_its_range_
     let mut config = client_config();
     config.setup_parameters =
         vec![KeyValuePair { key: varint(0x02), value: KvpValue::Varint(varint(100)) }];
-    let mut conn = Connection::connect(&addr.to_string(), config).await.expect("client connect");
+    let conn = Connection::connect(&addr.to_string(), config).await.expect("client connect");
     match conn.recv_and_dispatch().await.expect("read TRACK_STATUS") {
         ControlMessage::TrackStatus(_) => {}
         other => panic!("expected a TRACK_STATUS, got {other:?}"),

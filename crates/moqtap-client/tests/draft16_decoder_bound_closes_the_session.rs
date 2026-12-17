@@ -111,7 +111,7 @@ async fn an_empty_track_namespace_field_closes_the_quic_connection() {
         }
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     let err =

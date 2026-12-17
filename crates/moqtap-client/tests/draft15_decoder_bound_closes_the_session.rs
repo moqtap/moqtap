@@ -124,7 +124,7 @@ async fn an_oversized_reason_phrase_closes_the_quic_connection() {
         }
     });
 
-    let mut conn =
+    let conn =
         Connection::connect(&addr.to_string(), client_config()).await.expect("client connect");
 
     let err = conn.recv_control().await.expect_err("a 2,000-byte Reason Phrase must be refused");

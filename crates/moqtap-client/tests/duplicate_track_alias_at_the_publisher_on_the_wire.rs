@@ -203,7 +203,7 @@ macro_rules! publisher_alias_wire_gate {
 
                 let peer = tokio::spawn(async move { expect_close(server).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 
@@ -240,7 +240,7 @@ macro_rules! publisher_alias_wire_gate {
 
                 let peer = tokio::spawn(async move { expect_close_after_retry(server).await });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 

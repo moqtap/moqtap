@@ -30,6 +30,9 @@ use moqtap_client::dispatch::{
     FetchAnswered, FetchEnd, FetchLocation, FetchRefusal, InboundFetchKind, JoiningStart,
     ServedFetchRange,
 };
+// Used by the gates of drafts 11-23 only.
+#[allow(unused_imports)]
+use moqtap_client::dispatch::Refusal;
 use moqtap_codec::dispatch::AnyControlMessage;
 use moqtap_codec::kvp::{KeyValuePair, KvpValue};
 use moqtap_codec::types::TrackNamespace;
@@ -521,6 +524,21 @@ struct Seen {
     refused: String,
 }
 
+/// Wait for the peer's answers while a control read flushes what `refuse`
+/// queued on drafts 11-16.
+async fn flushed_until<T>(conn: &AnyConnection, peer: tokio::task::JoinHandle<T>) -> T {
+    let joined = tokio::time::timeout(PATIENCE * 2, async {
+        tokio::select! {
+            biased;
+            seen = peer => seen.expect("the peer task"),
+            read = conn.recv_and_dispatch() => {
+                panic!("the peer sent something: {:?}", read.map(|m| m.message_type_name()))
+            }
+        }
+    });
+    joined.await.expect("the peer hung")
+}
+
 /// One draft's gate.
 ///
 /// `$handshake` is `control` (drafts 11-16) or `streams` (drafts 17-23);
@@ -638,13 +656,65 @@ macro_rules! serve_gate {
                 code
             }
 
+            /// Ask two FETCHes and return their answers, holding the session
+            /// open.
+            async fn serve_refusals(
+                server: quinn::Endpoint,
+            ) -> (Vec<String>, quinn::Connection, Peer) {
+                let conn = server.accept().await.expect("accept").await.expect("tls handshake");
+                let mut peer = handshake(&conn).await;
+                let ask = Ask::Through { start: (0, 0), end: (0, 1) };
+                let mut answers = Vec::new();
+                for n in 0..2 {
+                    answers.push(peer.ask(&conn, DRAFT, fetch(request_id(n), ask)).await);
+                }
+                (answers, conn, peer)
+            }
+
+            #[tokio::test]
+            async fn refuse_answers_a_fetch_with_its_drafts_code() {
+                common::init_crypto();
+                let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
+                let peer = tokio::spawn(serve_refusals(endpoint));
+
+                let conn = tokio::time::timeout(
+                    PATIENCE,
+                    AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
+                )
+                .await
+                .expect("connect did not finish")
+                .expect("connect");
+                let reasons = [Refusal::NotSupported, Refusal::DoesNotExist];
+                for why in reasons {
+                    let arrival =
+                        tokio::time::timeout(PATIENCE, conn.recv_inbound_serving_fetch())
+                            .await
+                            .expect("nothing arrived")
+                            .expect("read the peer's FETCH");
+                    let AnyServedArrival::Fetch { request, .. } = arrival else {
+                        panic!("a FETCH did not come back as one");
+                    };
+                    let write = conn.refuse(request.into_request(), why).expect("refuse");
+                    tokio::time::timeout(PATIENCE, write)
+                        .await
+                        .expect("the refusal write did not finish")
+                        .expect("write the refusal");
+                }
+                let (seen, _session, _streams) = flushed_until(&conn, peer).await;
+                for (n, why) in reasons.into_iter().enumerate() {
+                    let code = why.code(DRAFT, false).expect("assigned");
+                    assert_eq!(seen[n], hex(&err(request_id(n), code)), "{DRAFT:?}: {why:?}");
+                }
+                conn.close(0, b"gate complete");
+            }
+
             #[tokio::test]
             async fn an_unfinished_fetch_writer_is_reset_with_cancelled_on_drop() {
                 common::init_crypto();
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve_cut_short(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
                 )
@@ -754,6 +824,57 @@ macro_rules! serve_gate {
                     let fetch = joining_fetch(last, UNJOINED, JoiningStart::GroupsBefore(1));
                     answers.push(peer.ask(&conn, DRAFT, fetch).await);
                     answers
+                }
+
+                async fn serve_unjoinable(
+                    server: quinn::Endpoint,
+                ) -> (String, quinn::Connection, Peer) {
+                    let conn =
+                        server.accept().await.expect("accept").await.expect("tls handshake");
+                    let mut peer = handshake(&conn).await;
+                    let fetch =
+                        joining_fetch(request_id(0), UNJOINED, JoiningStart::GroupsBefore(1));
+                    let answer = peer.ask(&conn, DRAFT, fetch).await;
+                    (answer, conn, peer)
+                }
+
+                #[tokio::test]
+                async fn refuse_answers_an_unjoinable_fetch_with_the_invalid_joining_code() {
+                    common::init_crypto();
+                    let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
+                    let peer = tokio::spawn(serve_unjoinable(endpoint));
+
+                    let conn = tokio::time::timeout(
+                        PATIENCE,
+                        AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
+                    )
+                    .await
+                    .expect("connect did not finish")
+                    .expect("connect");
+                    let arrival =
+                        tokio::time::timeout(PATIENCE, conn.recv_inbound_serving_fetch())
+                            .await
+                            .expect("nothing arrived")
+                            .expect("read the peer's FETCH");
+                    let AnyServedArrival::Fetch { request, .. } = arrival else {
+                        panic!("a FETCH did not come back as one");
+                    };
+                    let write = conn
+                        .refuse(request.into_request(), Refusal::DoesNotExist)
+                        .expect("refuse");
+                    tokio::time::timeout(PATIENCE, write)
+                        .await
+                        .expect("the refusal write did not finish")
+                        .expect("write the refusal");
+                    let (seen, _session, _streams) = flushed_until(&conn, peer).await;
+                    let invalid_joining =
+                        FetchRefusal::InvalidJoining.code(DRAFT).expect("assigned");
+                    assert_eq!(
+                        seen,
+                        hex(&err(request_id(0), invalid_joining)),
+                        "{DRAFT:?}: the endpoint's one code wins"
+                    );
+                    conn.close(0, b"gate complete");
                 }
 
                 #[tokio::test]
@@ -1372,7 +1493,7 @@ macro_rules! subscribe_id_refusal_gate {
                 common::init_crypto();
                 let (endpoint, addr) = common::spawn_server(&[DRAFT.quic_alpn()]);
                 let peer = tokio::spawn(serve(endpoint));
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     AnyConnection::connect(&addr.to_string(), client_config(DRAFT)),
                 )

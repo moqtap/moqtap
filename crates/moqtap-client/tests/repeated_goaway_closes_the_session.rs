@@ -171,7 +171,7 @@ macro_rules! repeated_goaway_gates {
                     }
                 });
 
-                let mut conn = Connection::connect(&addr.to_string(), client_config())
+                let conn = Connection::connect(&addr.to_string(), client_config())
                     .await
                     .expect("client connect");
 
@@ -525,7 +525,7 @@ macro_rules! uni_repeated_goaway_gates {
 
                 let config = ClientConfig::new(DraftVersion::$version, TransportType::Quic)
                     .with_skip_cert_verification(true);
-                let mut conn =
+                let conn =
                     Connection::connect(&addr.to_string(), config).await.expect("client connect");
 
                 conn.recv_and_dispatch().await.expect("the first GOAWAY must be accepted");

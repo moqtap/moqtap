@@ -51,7 +51,7 @@ use moqtap_codec::types::*;
 
 let config = ClientConfig::new(DraftVersion::Draft14, TransportType::Quic)
     .with_skip_cert_verification(true);
-let mut conn = Connection::connect("127.0.0.1:4443", config).await?;
+let conn = Connection::connect("127.0.0.1:4443", config).await?;
 
 // Wait for MAX_REQUEST_ID, then subscribe
 let _ = conn.recv_and_dispatch().await?;
@@ -67,14 +67,26 @@ let _req_id = conn.subscribe(
 conn.close(0, b"done");
 ```
 
+A connection takes `&self` and is `Send + Sync`, so one task can read the
+control stream while others accept data streams or send requests: share it
+through an `Arc`. Only one control read runs at a time; a second fails with
+`ConnectionError::ControlReadInProgress`.
+
+Control messages are queued and written by the next read, accept or
+`flush_control`. A stream of the wrong kind waits for the accept of its own
+kind, so a caller that accepts only subgroup streams does not see fetch
+streams. `with_endpoint` and `with_endpoint_mut` run a closure on the
+endpoint state; a message the closure builds is not sent, and the closure
+must not call the connection.
+
 ## Draft-agnostic entry point (`dispatch`)
 
 The `dispatch` module is the shared facade for downstream consumers that
 need to hold a MoQT connection without compile-time coupling to one draft:
 
 - `AnyConnection` — enum wrapping each enabled draft's `Connection`.
-  Exposes `draft`, `set_observer`, `clear_observer`, `close`, and
-  draft-agnostic shorthands for the common requests (`subscribe`, `fetch`,
+  Exposes `draft`, `set_observer`, `clear_observer`, `close`, `refuse`,
+  `grant_requests`, and draft-agnostic shorthands for the common requests (`subscribe`, `fetch`,
   `track_status`, `subscribe_namespace`). For anything the shorthands do not
   carry — parameters, a fill, a draft's own fields — match on the variant.
 - `FetchRange` and `FetchEnd` — the range `AnyConnection::fetch` asks for.

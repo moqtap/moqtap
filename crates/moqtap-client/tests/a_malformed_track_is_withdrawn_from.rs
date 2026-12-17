@@ -478,7 +478,7 @@ macro_rules! withdrawal_gates {
             /// Fetch is made by naming it, and the gate that makes one is the
             /// only reader of it.
             async fn subscribed(addr: &str) -> (Connection, VarInt) {
-                let mut conn =
+                let conn =
                     tokio::time::timeout(PATIENCE, Connection::connect(addr, client_config()))
                         .await
                         .expect("connect did not finish")
@@ -549,7 +549,7 @@ macro_rules! withdrawal_gates {
                     )
                 );
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     Some(MalformedTrackCondition::MixedForwardingPreference),
                     "an application that missed the error should still be able to learn why \
                      the subscription ended"
@@ -623,7 +623,7 @@ macro_rules! withdrawal_gates {
                     crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
                 let peer = tokio::spawn(publishing_peer(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )
@@ -676,7 +676,7 @@ macro_rules! withdrawal_gates {
                     (Pref::Subgroup, Pref::Datagram),
                 );
 
-                let mut conn = conn;
+                let conn = conn;
                 crate::withdrawal_subscribe!($sub, conn, namespace(), TRACK)
                     .await
                     .expect("subscribe again");
@@ -729,7 +729,7 @@ macro_rules! withdrawal_gates {
                     assert_eq!(header.track_alias(), ALIAS, "the wrong track came back");
                 }
                 assert_eq!(
-                    conn.endpoint().malformed_track(&namespace(), TRACK),
+                    conn.with_endpoint(|ep| ep.malformed_track(&namespace(), TRACK)),
                     None,
                     "nothing about this track is malformed"
                 );
@@ -882,7 +882,7 @@ macro_rules! withdrawal_fetch_gates {
                 crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
             let peer = tokio::spawn(fetching_peer(endpoint));
 
-            let (mut conn, _) = subscribed(&addr.to_string()).await;
+            let (conn, _) = subscribed(&addr.to_string()).await;
             let mine = crate::withdrawal_fetch!($sig, conn, namespace(), TRACK)
                 .await
                 .expect("fetch the track this session is also subscribed to");
@@ -931,7 +931,7 @@ macro_rules! withdrawal_fetch_gates {
                 crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
             let peer = tokio::spawn(fetching_peer(endpoint));
 
-            let (mut conn, _) = subscribed(&addr.to_string()).await;
+            let (conn, _) = subscribed(&addr.to_string()).await;
             crate::withdrawal_fetch!($sig, conn, namespace(), OTHER_TRACK)
                 .await
                 .expect("fetch a track nothing is wrong with");
@@ -981,7 +981,7 @@ macro_rules! withdrawal_joining_gate {
                 crate::common::spawn_server(&[DraftVersion::$version.quic_alpn()]);
             let peer = tokio::spawn(fetching_peer(endpoint));
 
-            let (mut conn, subscription) = subscribed(&addr.to_string()).await;
+            let (conn, subscription) = subscribed(&addr.to_string()).await;
             let mine = withdrawal_joining_fetch!($sig, conn, subscription)
                 .await
                 .expect("join the subscription this session already has");

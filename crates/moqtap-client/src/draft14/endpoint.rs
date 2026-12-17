@@ -1958,6 +1958,11 @@ impl Endpoint {
         }))
     }
 
+    /// The SUBSCRIBE the peer sent under `request_id`, while it is held.
+    pub(crate) fn peer_subscribe(&self, request_id: u64) -> Option<&message::Subscribe> {
+        self.inbound_subscribes.get(&request_id).map(|sub| &sub.message)
+    }
+
     /// Process an incoming UNSUBSCRIBE, ending a subscription this endpoint
     /// publishes and freeing the Track Alias it held.
     ///

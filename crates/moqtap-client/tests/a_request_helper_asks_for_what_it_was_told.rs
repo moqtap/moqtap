@@ -696,7 +696,7 @@ macro_rules! request_helper_gates {
                 let (endpoint, addr) = crate::common::spawn_server(&[$version.quic_alpn()]);
                 let peer = tokio::spawn(reading_peer(endpoint));
 
-                let mut conn = tokio::time::timeout(
+                let conn = tokio::time::timeout(
                     PATIENCE,
                     Connection::connect(&addr.to_string(), client_config()),
                 )
