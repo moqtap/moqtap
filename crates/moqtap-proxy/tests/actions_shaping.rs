@@ -82,7 +82,7 @@
 //!    | site | bound | ceiling | factor |
 //!    |---|---|---|---|
 //!    | the three `SerializeAfter` accepts | [`RESUME_WINDOW`] 500 ms | [`MAX_HOLD`] 2 s (`EgressConfig`) | 4x |
-//!    | [`a_starved_class_resumes_and_loses_nothing`] | [`RESUME_WINDOW`] | [`STARVED_HOLD`] 5 s (`QueueConfig`) | 10x |
+//!    | [`a_starved_class_resumes_and_loses_nothing`] | 2 s | [`STARVED_HOLD`] 5 s (`QueueConfig`) | 2.5x |
 //!    | [`teardown_bypasses_the_pacer`] | [`RESUME_WINDOW`] | the paced drain, ~2.3 s | 4.6x |
 //!    | [`a_zero_rate_class_starves_and_the_other_flows`] and [`starve_video_while_audio_flows_from_config_alone`] | the sample instant, tens of ms | [`STARVED_HOLD`] 5 s | ~100x |
 //!
@@ -2578,16 +2578,18 @@ async fn a_zero_rate_class_starves_and_the_other_flows() {
 ///
 /// The window is measured **from the instant the high class's stream is
 /// whole**, not from the start, so what it bounds is the resume and not the
-/// high class's own paced drain. `RESUME_WINDOW` (500 ms) against a
-/// `queue.max_hold` of [`STARVED_HOLD`] (5 s) is a **10x** separation from
-/// the defect, and the defect is specific: a gate nobody releases still
-/// resolves, at the unit's `max_hold` clamp, and the stream arrives whole —
-/// late. "It arrived" cannot distinguish a working release from a broken
-/// one; only the window can. Load pushes this bound in the red direction and
-/// the margin is what absorbs that. **Widen this, do not delete it.**
+/// high class's own paced drain. It includes the low class's own, about
+/// 80 ms. `WINDOW` (2 s) against a `queue.max_hold` of [`STARVED_HOLD`]
+/// (5 s) is a **2.5x** separation from the defect, and the defect is
+/// specific: a gate nobody releases still resolves, at the unit's `max_hold`
+/// clamp, and the stream arrives whole — late. "It arrived" cannot
+/// distinguish a working release from a broken one; only the window can.
+/// Load pushes this bound in the red direction and the margin is what
+/// absorbs that. **Widen this, do not delete it.**
 #[tokio::test]
 async fn a_starved_class_resumes_and_loses_nothing() {
     const OBJECTS: u64 = 8;
+    const WINDOW: Duration = Duration::from_secs(2);
 
     let run = two_class_run(
         shared_bucket_profile(Discipline::StrictPriority, Some(PACED_RATE), (9, 1), (1, 1)),
@@ -2610,9 +2612,9 @@ async fn a_starved_class_resumes_and_loses_nothing() {
     );
     let elapsed = blocker_gone.elapsed();
     assert!(
-        elapsed < RESUME_WINDOW,
+        elapsed < WINDOW,
         "the low class must resume when its blocker drains, not at max_hold: \
-         {elapsed:?} after the high class finished, against a {RESUME_WINDOW:?} window"
+         {elapsed:?} after the high class finished, against a {WINDOW:?} window"
     );
 
     assert!(

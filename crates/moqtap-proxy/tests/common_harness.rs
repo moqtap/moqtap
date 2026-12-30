@@ -37,12 +37,12 @@ const DRAFT: DraftVersion = DraftVersion::Draft19;
 const RESET_CODE: u64 = 0x2A;
 const STOP_CODE: u64 = 0x0B;
 
-/// How long the client waits between objects.
+/// How long the client waits after one object arrives before sending the next.
 const GAP: Duration = Duration::from_millis(120);
 
-/// How much of that gap the recorded instants must reproduce. Well under
-/// `GAP`, so a loaded machine cannot fail this by being slow — only a
-/// receiver that is not stamping per read can.
+/// How much of that gap the recorded instants must reproduce. Each object is
+/// sent `GAP` after the relay has the one before it, so load can only widen
+/// the gap — only a receiver that is not stamping per read can close it.
 const MIN_GAP: Duration = Duration::from_millis(60);
 
 /// The Track Aliases the two-stream demux fixture tells its streams apart
@@ -122,24 +122,26 @@ async fn the_harness_reports_objects_bytes_timing_and_counters() {
 
     let (_client_ep, client_conn) = common::connect_client(proxy.addr, b"moq-00").await;
     let mut send = client_conn.open_uni().await.expect("open_uni");
-    // Header and object 0 together, then a real pause before each of the
-    // next two. `GAP` is the timing signal the assertions below read back.
+    // Header and object 0 together. Each later object waits for the relay to
+    // have everything before it, then for `GAP`, so no two share a read.
     send.write_all(&head).await.expect("write header");
     send.write_all(&objects[0]).await.expect("write object 0");
+    let rx: TimedReceiver = tokio::time::timeout(common::TIMEOUT, uni)
+        .await
+        .expect("relay saw the stream")
+        .expect("join");
+    let mut sent = head.len() + objects[0].len();
     for object in &objects[1..] {
+        rx.wait_for_bytes(sent).await;
         tokio::time::sleep(GAP).await;
         // In small pieces, so the 2 KiB object straddles read boundaries
         // and `into_objects` has to reassemble rather than read one chunk.
         for piece in object.chunks(64) {
             send.write_all(piece).await.expect("write object");
         }
+        sent += object.len();
     }
     send.finish().expect("finish");
-
-    let rx: TimedReceiver = tokio::time::timeout(common::TIMEOUT, uni)
-        .await
-        .expect("relay saw the stream")
-        .expect("join");
 
     let got = rx.wait_for_bytes(stream.len()).await;
     assert_eq!(got, stream, "the harness must capture every forwarded byte");
