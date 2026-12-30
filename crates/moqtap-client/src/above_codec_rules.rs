@@ -3269,6 +3269,182 @@ impl CodecRule {
     }
 }
 
+/// What one of a draft's *own* `ConnectionError` variants is — the ones outside
+/// the ten every draft shares.
+///
+/// Returned by `Connection::draft_specific_cause`, which every draft
+/// implements exhaustively over its own error type. `None` from that function
+/// means the variant is one of the shared ten, which
+/// [`crate::dispatch::AnyConnectionError`] classifies itself and never asks a
+/// draft about.
+///
+/// The split is the whole point: the two are opposite findings, one this build
+/// declining to do something and the other a relay having done something the
+/// draft forbids. Without it both reach a consumer as prose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftSpecificCause {
+    /// This endpoint refused the call. Nothing was written and no state moved.
+    ///
+    /// A message handed to the control stream that belongs on a request stream,
+    /// a `respond_*` helper pointed at a request this endpoint opened, a FIN
+    /// asked for before the response the draft requires first, an object asked
+    /// for before the header it is framed against. Every one of them is this
+    /// side being told to do something it will not do, and every one of them
+    /// reaches [`crate::dispatch::ErrorCause::Facade`].
+    ///
+    /// # And one that is not a call at all
+    ///
+    /// `ConnectionError::ControlMessageNarrowing` is the odd member, and it is
+    /// here for the reason the rest are rather than because it looks like them.
+    /// Every draft's `recv_control` decodes into `AnyControlMessage` and then
+    /// narrows the result to its own draft, and the arm that catches a
+    /// narrowing that did not work is unreachable: the decoder was this draft's,
+    /// so the variant can only be this draft's. Nothing pins that.
+    ///
+    /// Spelled as `CodecError::UnknownMessageType(0)` the placeholder would not
+    /// stay inert. Every draft's `codec_session_error_code` answers that
+    /// variant `Some(PROTOCOL_VIOLATION)`, so an unreachable arm being reached
+    /// would reach a caller as *the peer sent a control message type this
+    /// draft does not assign, and the session must be closed with a Protocol
+    /// Violation* — with `0x00` riding along as the codepoint that proved it.
+    /// A conformance report reading that publishes a named accusation against a
+    /// relay, carrying a piece of evidence, for a defect in this build. Better
+    /// dressed than any accusation it makes on real grounds, and false.
+    ///
+    /// So it is a variant of its own and it answers here. That does not make
+    /// the arm reachable; it makes reaching it say *this build declined* rather
+    /// than *the peer violated*, with no rule and no close code for anything
+    /// downstream to read out of it.
+    LocalRefusal,
+    /// The peer broke a rule this endpoint enforces above its decoder.
+    PeerViolation {
+        /// Which rule, named the same way on every draft that states it.
+        rule: AboveCodecRule,
+        /// The session error code **this draft's own text** requires be sent
+        /// for it, where it names one.
+        ///
+        /// Exactly the contract [`crate::dispatch::ErrorCause::Codec`] gives
+        /// `close`, and for the same reason: a rule a draft attaches no
+        /// consequence to is not grounds to name a peer.
+        close: Option<u64>,
+    },
+    /// The decoder refused what the peer sent, and the draft's own variant
+    /// carries the refusal with something the codec's error does not name.
+    ///
+    /// [`crate::dispatch::AnyConnectionError`] reports it as
+    /// [`crate::dispatch::ErrorCause::Codec`], as it does a bare codec error.
+    Codec {
+        /// The decoder's refusal.
+        error: moqtap_codec::error::CodecError,
+        /// The session error code this draft's `codec_session_error_code`
+        /// names for it, where it names one.
+        close: Option<u64>,
+    },
+}
+
+/// Whose doing one of a draft's `EndpointError` variants is.
+///
+/// Returned by `EndpointError::fault`, which every draft implements
+/// exhaustively over its own error type — no wildcard arm, so a variant added
+/// to a draft is a compile error beside the sentence it enforces rather than a
+/// silent arrival on the wrong side of this answer.
+///
+/// # The question it answers, and the one it does not
+///
+/// The endpoint's error type mixes two opposite findings under one name, and
+/// they read alike as prose. Some of its variants are raised while **reading**
+/// what the peer sent, and they are the peer's doing. The rest are raised while
+/// this endpoint is **writing**, or refusing to, and they are this side's — the
+/// call failed, nothing reached the wire, and there is nothing to say about the
+/// relay.
+///
+/// The code the draft requires be sent is deliberately not carried here.
+/// `EndpointError::session_error_code` already answers it, per draft, quoting
+/// the sentence that names it, and a second copy of that table beside this one
+/// could disagree with it. [`crate::dispatch::AnyConnectionError`] reads both
+/// and pairs them.
+///
+/// # Why `Some(code)` is not the test
+///
+/// It looks like one: a variant the draft answers with a session close is a
+/// variant a peer broke a rule to reach. It is not, and the counterexample is
+/// concrete. On every draft from 07 to 16, the send path refusing to advertise
+/// a ceiling that does not increase — `send_max_subscribe_id` on drafts 07
+/// through 10, `send_max_request_id` on 11 through 16 — and a peer sending a
+/// ceiling of its own that does not increase are one variant apart: under a
+/// single variant `session_error_code` answers both `Some(PROTOCOL_VIOLATION)`,
+/// so a local refusal to write a message publishes as a relay breaking the
+/// ceiling rule. That rule is stated of MAX_SUBSCRIBE_ID on drafts 07 through
+/// 10 and of MAX_REQUEST_ID on 11 through 16, and the section moves under it
+/// four times across the ten: 6.20, 7.20, 8.4, 8.5 and 9.5 — see
+/// [`AboveCodecRule::MaxRequestIdDecreased`]'s citations for which drafts each
+/// of those covers. Each side has a variant of its own for that reason, and
+/// this enum is what makes the collision visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointFault {
+    /// This endpoint's own doing: a call it refused, or state of its own that
+    /// would not take one.
+    ///
+    /// Nothing reached the wire. A response offered for a request the draft
+    /// requires be refused, a message handed to the wrong writer, an alias this
+    /// endpoint was asked to give to a second track, a session that is closed
+    /// or draining. Every one of them is evidence about this build and none of
+    /// them is evidence about a peer, so all of them reach
+    /// [`crate::dispatch::ErrorCause::Endpoint`], which
+    /// [`crate::dispatch::AnyConnectionError::is_local`] counts.
+    ///
+    /// A peer can *cause* one of these without having broken anything this
+    /// endpoint may name it for. A request whose filters the draft says to
+    /// reject is refused here when a REQUEST_OK is offered for it, because the
+    /// refusal is a reply and a reply needs the request to have been taken
+    /// first; what failed is this side's attempt to accept it.
+    ThisEndpoint,
+    /// The peer did what the draft forbids, and this endpoint caught it
+    /// reading.
+    Peer(AboveCodecRule),
+    /// Both are reachable through this variant and the variant cannot say
+    /// which.
+    ///
+    /// Answered like [`Self::ThisEndpoint`] — reaching
+    /// [`crate::dispatch::ErrorCause::Endpoint`], counted by
+    /// [`crate::dispatch::AnyConnectionError::is_local`] — because that is the
+    /// safe direction and the one this facade already took: a failure that has
+    /// not been told apart is not evidence against a relay.
+    ///
+    /// Kept as its own answer rather than folded into `ThisEndpoint` so that
+    /// the ones still to be told apart are a list the compiler can produce.
+    /// There are two kinds:
+    ///
+    /// - **The state machines.** `Session`, `Subscription`, `Fetch`,
+    ///   `Namespace`, `TrackStatus`, `PublishFlow`, `Setup` all render as
+    ///   *invalid transition from X on event Y*, and the same sentence covers
+    ///   this endpoint declining to send a message in a state that forbids it
+    ///   and a peer having sent one. Telling those apart is a pass of its own.
+    /// - **The unknown-request errors.** `UnknownRequest` and its earlier name
+    ///   `UnknownSubscribe` are raised on more than sixty call sites per draft,
+    ///   about half of them reading a response that names an id this session
+    ///   never issued — the peer's doing — and about half of them a caller
+    ///   naming one of its own that does not exist.
+    ///
+    /// Neither is published as anything: both answer `is_local` true. What this
+    /// enum adds is that they are countable.
+    EitherEnd,
+}
+
+impl EndpointFault {
+    /// The rule this fault names, or `None` where it names none.
+    ///
+    /// `None` for both of the non-peer answers, which is the same collapse
+    /// [`crate::dispatch::ErrorCause`] performs: neither is grounds to name a
+    /// relay, and a caller that needs to tell them apart has the variant.
+    pub fn rule(self) -> Option<AboveCodecRule> {
+        match self {
+            Self::Peer(rule) => Some(rule),
+            Self::ThisEndpoint | Self::EitherEnd => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3614,182 +3790,6 @@ mod tests {
                 AboveCodecRule::MessageOnTheWrongStream.citation(draft).is_none(),
                 "draft-{draft:02} acquired a citation for a rule no draft states"
             );
-        }
-    }
-}
-
-/// What one of a draft's *own* `ConnectionError` variants is — the ones outside
-/// the ten every draft shares.
-///
-/// Returned by `Connection::draft_specific_cause`, which every draft
-/// implements exhaustively over its own error type. `None` from that function
-/// means the variant is one of the shared ten, which
-/// [`crate::dispatch::AnyConnectionError`] classifies itself and never asks a
-/// draft about.
-///
-/// The split is the whole point: the two are opposite findings, one this build
-/// declining to do something and the other a relay having done something the
-/// draft forbids. Without it both reach a consumer as prose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftSpecificCause {
-    /// This endpoint refused the call. Nothing was written and no state moved.
-    ///
-    /// A message handed to the control stream that belongs on a request stream,
-    /// a `respond_*` helper pointed at a request this endpoint opened, a FIN
-    /// asked for before the response the draft requires first, an object asked
-    /// for before the header it is framed against. Every one of them is this
-    /// side being told to do something it will not do, and every one of them
-    /// reaches [`crate::dispatch::ErrorCause::Facade`].
-    ///
-    /// # And one that is not a call at all
-    ///
-    /// `ConnectionError::ControlMessageNarrowing` is the odd member, and it is
-    /// here for the reason the rest are rather than because it looks like them.
-    /// Every draft's `recv_control` decodes into `AnyControlMessage` and then
-    /// narrows the result to its own draft, and the arm that catches a
-    /// narrowing that did not work is unreachable: the decoder was this draft's,
-    /// so the variant can only be this draft's. Nothing pins that.
-    ///
-    /// Spelled as `CodecError::UnknownMessageType(0)` the placeholder would not
-    /// stay inert. Every draft's `codec_session_error_code` answers that
-    /// variant `Some(PROTOCOL_VIOLATION)`, so an unreachable arm being reached
-    /// would reach a caller as *the peer sent a control message type this
-    /// draft does not assign, and the session must be closed with a Protocol
-    /// Violation* — with `0x00` riding along as the codepoint that proved it.
-    /// A conformance report reading that publishes a named accusation against a
-    /// relay, carrying a piece of evidence, for a defect in this build. Better
-    /// dressed than any accusation it makes on real grounds, and false.
-    ///
-    /// So it is a variant of its own and it answers here. That does not make
-    /// the arm reachable; it makes reaching it say *this build declined* rather
-    /// than *the peer violated*, with no rule and no close code for anything
-    /// downstream to read out of it.
-    LocalRefusal,
-    /// The peer broke a rule this endpoint enforces above its decoder.
-    PeerViolation {
-        /// Which rule, named the same way on every draft that states it.
-        rule: AboveCodecRule,
-        /// The session error code **this draft's own text** requires be sent
-        /// for it, where it names one.
-        ///
-        /// Exactly the contract [`crate::dispatch::ErrorCause::Codec`] gives
-        /// `close`, and for the same reason: a rule a draft attaches no
-        /// consequence to is not grounds to name a peer.
-        close: Option<u64>,
-    },
-    /// The decoder refused what the peer sent, and the draft's own variant
-    /// carries the refusal with something the codec's error does not name.
-    ///
-    /// [`crate::dispatch::AnyConnectionError`] reports it as
-    /// [`crate::dispatch::ErrorCause::Codec`], as it does a bare codec error.
-    Codec {
-        /// The decoder's refusal.
-        error: moqtap_codec::error::CodecError,
-        /// The session error code this draft's `codec_session_error_code`
-        /// names for it, where it names one.
-        close: Option<u64>,
-    },
-}
-
-/// Whose doing one of a draft's `EndpointError` variants is.
-///
-/// Returned by `EndpointError::fault`, which every draft implements
-/// exhaustively over its own error type — no wildcard arm, so a variant added
-/// to a draft is a compile error beside the sentence it enforces rather than a
-/// silent arrival on the wrong side of this answer.
-///
-/// # The question it answers, and the one it does not
-///
-/// The endpoint's error type mixes two opposite findings under one name, and
-/// they read alike as prose. Some of its variants are raised while **reading**
-/// what the peer sent, and they are the peer's doing. The rest are raised while
-/// this endpoint is **writing**, or refusing to, and they are this side's — the
-/// call failed, nothing reached the wire, and there is nothing to say about the
-/// relay.
-///
-/// The code the draft requires be sent is deliberately not carried here.
-/// `EndpointError::session_error_code` already answers it, per draft, quoting
-/// the sentence that names it, and a second copy of that table beside this one
-/// could disagree with it. [`crate::dispatch::AnyConnectionError`] reads both
-/// and pairs them.
-///
-/// # Why `Some(code)` is not the test
-///
-/// It looks like one: a variant the draft answers with a session close is a
-/// variant a peer broke a rule to reach. It is not, and the counterexample is
-/// concrete. On every draft from 07 to 16, the send path refusing to advertise
-/// a ceiling that does not increase — `send_max_subscribe_id` on drafts 07
-/// through 10, `send_max_request_id` on 11 through 16 — and a peer sending a
-/// ceiling of its own that does not increase are one variant apart: under a
-/// single variant `session_error_code` answers both `Some(PROTOCOL_VIOLATION)`,
-/// so a local refusal to write a message publishes as a relay breaking the
-/// ceiling rule. That rule is stated of MAX_SUBSCRIBE_ID on drafts 07 through
-/// 10 and of MAX_REQUEST_ID on 11 through 16, and the section moves under it
-/// four times across the ten: 6.20, 7.20, 8.4, 8.5 and 9.5 — see
-/// [`AboveCodecRule::MaxRequestIdDecreased`]'s citations for which drafts each
-/// of those covers. Each side has a variant of its own for that reason, and
-/// this enum is what makes the collision visible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndpointFault {
-    /// This endpoint's own doing: a call it refused, or state of its own that
-    /// would not take one.
-    ///
-    /// Nothing reached the wire. A response offered for a request the draft
-    /// requires be refused, a message handed to the wrong writer, an alias this
-    /// endpoint was asked to give to a second track, a session that is closed
-    /// or draining. Every one of them is evidence about this build and none of
-    /// them is evidence about a peer, so all of them reach
-    /// [`crate::dispatch::ErrorCause::Endpoint`], which
-    /// [`crate::dispatch::AnyConnectionError::is_local`] counts.
-    ///
-    /// A peer can *cause* one of these without having broken anything this
-    /// endpoint may name it for. A request whose filters the draft says to
-    /// reject is refused here when a REQUEST_OK is offered for it, because the
-    /// refusal is a reply and a reply needs the request to have been taken
-    /// first; what failed is this side's attempt to accept it.
-    ThisEndpoint,
-    /// The peer did what the draft forbids, and this endpoint caught it
-    /// reading.
-    Peer(AboveCodecRule),
-    /// Both are reachable through this variant and the variant cannot say
-    /// which.
-    ///
-    /// Answered like [`Self::ThisEndpoint`] — reaching
-    /// [`crate::dispatch::ErrorCause::Endpoint`], counted by
-    /// [`crate::dispatch::AnyConnectionError::is_local`] — because that is the
-    /// safe direction and the one this facade already took: a failure that has
-    /// not been told apart is not evidence against a relay.
-    ///
-    /// Kept as its own answer rather than folded into `ThisEndpoint` so that
-    /// the ones still to be told apart are a list the compiler can produce.
-    /// There are two kinds:
-    ///
-    /// - **The state machines.** `Session`, `Subscription`, `Fetch`,
-    ///   `Namespace`, `TrackStatus`, `PublishFlow`, `Setup` all render as
-    ///   *invalid transition from X on event Y*, and the same sentence covers
-    ///   this endpoint declining to send a message in a state that forbids it
-    ///   and a peer having sent one. Telling those apart is a pass of its own.
-    /// - **The unknown-request errors.** `UnknownRequest` and its earlier name
-    ///   `UnknownSubscribe` are raised on more than sixty call sites per draft,
-    ///   about half of them reading a response that names an id this session
-    ///   never issued — the peer's doing — and about half of them a caller
-    ///   naming one of its own that does not exist.
-    ///
-    /// Neither is published as anything: both answer `is_local` true. What this
-    /// enum adds is that they are countable.
-    EitherEnd,
-}
-
-impl EndpointFault {
-    /// The rule this fault names, or `None` where it names none.
-    ///
-    /// `None` for both of the non-peer answers, which is the same collapse
-    /// [`crate::dispatch::ErrorCause`] performs: neither is grounds to name a
-    /// relay, and a caller that needs to tell them apart has the variant.
-    pub fn rule(self) -> Option<AboveCodecRule> {
-        match self {
-            Self::Peer(rule) => Some(rule),
-            Self::ThisEndpoint | Self::EitherEnd => None,
         }
     }
 }

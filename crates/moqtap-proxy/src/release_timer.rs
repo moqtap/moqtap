@@ -690,7 +690,7 @@ mod tests {
 
         let waker = Waker::from(Arc::clone(&state));
         let mut cx = Context::from_waker(&waker);
-        let mut cancelled = Box::pin(deadline.token().cancelled());
+        let mut cancelled = std::pin::pin!(deadline.token().cancelled());
         assert_eq!(
             cancelled.as_mut().poll(&mut cx),
             Poll::Pending,

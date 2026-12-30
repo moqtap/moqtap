@@ -458,52 +458,6 @@ impl SubscribeAnnouncesErrorCode {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_error_code_roundtrip() {
-        for code in [
-            SessionErrorCode::NoError,
-            SessionErrorCode::InternalError,
-            SessionErrorCode::Unauthorized,
-            SessionErrorCode::ProtocolViolation,
-            SessionErrorCode::DuplicateTrackAlias,
-            SessionErrorCode::ParameterLengthMismatch,
-            SessionErrorCode::TooManySubscribes,
-            SessionErrorCode::GoawayTimeout,
-            SessionErrorCode::ControlMessageTimeout,
-            SessionErrorCode::DataStreamTimeout,
-        ] {
-            assert_eq!(SessionErrorCode::from_u64(code.as_u64()), Some(code));
-        }
-    }
-
-    #[test]
-    fn unknown_codes_are_none() {
-        // 0x7..=0xF are unassigned in draft-09's termination table, and the
-        // table stops at 0x12. Assert over the whole gap rather than a sample.
-        for code in 0x7..=0xF {
-            assert_eq!(SessionErrorCode::from_u64(code), None, "0x{code:x}");
-        }
-        assert_eq!(SessionErrorCode::from_u64(0x13), None);
-        assert_eq!(AnnounceErrorCode::from_u64(0x5), None);
-        assert_eq!(SubscribeErrorCode::from_u64(0x7), None);
-        assert_eq!(FetchErrorCode::from_u64(0x6), None);
-        assert_eq!(SubscribeDoneStatusCode::from_u64(0x7), None);
-        assert_eq!(SubscribeAnnouncesErrorCode::from_u64(0x5), None);
-        assert_eq!(SessionErrorCode::from_u64(u64::MAX), None);
-    }
-
-    #[test]
-    fn fetch_error_has_no_retry_track_alias() {
-        // draft-09 gives SUBSCRIBE_ERROR 0x6 but stops FETCH_ERROR at 0x5.
-        assert_eq!(SubscribeErrorCode::from_u64(0x6), Some(SubscribeErrorCode::RetryTrackAlias));
-        assert_eq!(FetchErrorCode::from_u64(0x6), None);
-    }
-}
-
 /// TRACK_STATUS Status Code values (draft-09, Section 7.24).
 ///
 /// The draft defines these as a prose list rather than as a `Code`/`Reason`
@@ -559,5 +513,51 @@ impl TrackStatusCode {
     /// Return the raw u64 value of this status code.
     pub fn as_u64(self) -> u64 {
         self as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_error_code_roundtrip() {
+        for code in [
+            SessionErrorCode::NoError,
+            SessionErrorCode::InternalError,
+            SessionErrorCode::Unauthorized,
+            SessionErrorCode::ProtocolViolation,
+            SessionErrorCode::DuplicateTrackAlias,
+            SessionErrorCode::ParameterLengthMismatch,
+            SessionErrorCode::TooManySubscribes,
+            SessionErrorCode::GoawayTimeout,
+            SessionErrorCode::ControlMessageTimeout,
+            SessionErrorCode::DataStreamTimeout,
+        ] {
+            assert_eq!(SessionErrorCode::from_u64(code.as_u64()), Some(code));
+        }
+    }
+
+    #[test]
+    fn unknown_codes_are_none() {
+        // 0x7..=0xF are unassigned in draft-09's termination table, and the
+        // table stops at 0x12. Assert over the whole gap rather than a sample.
+        for code in 0x7..=0xF {
+            assert_eq!(SessionErrorCode::from_u64(code), None, "0x{code:x}");
+        }
+        assert_eq!(SessionErrorCode::from_u64(0x13), None);
+        assert_eq!(AnnounceErrorCode::from_u64(0x5), None);
+        assert_eq!(SubscribeErrorCode::from_u64(0x7), None);
+        assert_eq!(FetchErrorCode::from_u64(0x6), None);
+        assert_eq!(SubscribeDoneStatusCode::from_u64(0x7), None);
+        assert_eq!(SubscribeAnnouncesErrorCode::from_u64(0x5), None);
+        assert_eq!(SessionErrorCode::from_u64(u64::MAX), None);
+    }
+
+    #[test]
+    fn fetch_error_has_no_retry_track_alias() {
+        // draft-09 gives SUBSCRIBE_ERROR 0x6 but stops FETCH_ERROR at 0x5.
+        assert_eq!(SubscribeErrorCode::from_u64(0x6), Some(SubscribeErrorCode::RetryTrackAlias));
+        assert_eq!(FetchErrorCode::from_u64(0x6), None);
     }
 }
