@@ -39,7 +39,7 @@ moqtap-client = { path = "crates/moqtap-client", version = "0.17.0", default-fea
 moqtap-proxy = { path = "crates/moqtap-proxy", version = "0.16.0" }
 # No `default-features = false`: this crate declares no `default` key at all, so
 # every feature it has is opt-in at the member manifest.
-quinn-netem = { path = "crates/quinn-netem", version = "0.3.1" }
+quinn-netem = { path = "crates/quinn-netem", version = "0.3.2" }
 bytes = "1"
 thiserror = "2"
 quinn = "0.11.12"

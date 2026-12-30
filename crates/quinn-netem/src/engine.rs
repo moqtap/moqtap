@@ -396,6 +396,12 @@ impl Impairer {
         )
     }
 
+    /// Bytes per second the link carries at `now`, when a rate model says.
+    #[allow(dead_code)]
+    pub(crate) fn bytes_per_second(&self, now: Tick) -> Option<u64> {
+        active_profile(&self.profile, now).rate.map(|r| r.bps.div_ceil(8))
+    }
+
     /// Re-seed every generator of this direction and reset the delay
     /// correlation state.
     ///

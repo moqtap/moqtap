@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-30
+
+### Added
+
+- `ImpairHandle::send_errors`: held datagrams the inner socket failed to send,
+  previously lost without a count.
+
+### Fixed
+
+- After a stall, a peer's overdue datagrams left in one burst that could
+  overflow the receiver's socket buffer. They now go out in 12 KiB chunks, at up
+  to three times the pace they were scheduled at.
+- On Windows held datagrams could leave a whole 15 ms timer tick late, in bursts
+  above 64 KiB on fast links. The release thread now waits more precisely.
+- A datagram due immediately could overtake a peer's overdue ones, and a sending
+  thread interrupted at the wrong moment let later datagrams overtake one.
+
 ## [0.3.1] - 2026-11-03
 
 - Shorter code comments; no change in behaviour.

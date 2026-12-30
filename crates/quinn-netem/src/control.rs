@@ -45,7 +45,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,7 @@ struct Shared {
     /// Every peer's decisions, folded together. Read without a lock.
     stats: Stats,
     recording: AtomicBool,
+    send_errors: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -384,6 +385,12 @@ impl ImpairHandle {
         lock(&self.shared.core).peers.get(&peer).map(|p| p.stats.snapshot())
     }
 
+    /// Held datagrams the inner socket failed to send, which are lost. Not in
+    /// [`StatsSnapshot`], and not part of its conservation identity.
+    pub fn send_errors(&self) -> u64 {
+        self.shared.send_errors.load(Relaxed)
+    }
+
     /// Record every decision. Off by default.
     pub fn record_decisions(&self, on: bool) {
         self.shared.recording.store(on, Relaxed);
@@ -403,6 +410,24 @@ impl ImpairHandle {
     }
 }
 
+/// A tick, and the instant it was read at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct Moment {
+    pub(crate) tick: Tick,
+    at: Instant,
+}
+
+#[allow(dead_code)]
+impl Moment {
+    /// The instant `release` falls at. Reading the clock again instead would
+    /// delay a datagram by however long its thread was preempted, and let the
+    /// next one overtake it.
+    pub(crate) fn instant(&self, release: Tick) -> Instant {
+        self.at + Duration::from_nanos(release.since(self.tick))
+    }
+}
+
 /// The seam the socket decorator drives this state through.
 #[allow(dead_code)]
 impl ImpairHandle {
@@ -419,14 +444,14 @@ impl ImpairHandle {
             || core.overrides.values().any(|(o, _)| matches!(o, Override::Armed(_)))
     }
 
-    /// The peer's tick, building its link if it has none. `None` means the
-    /// peer is left untouched.
-    pub(crate) fn begin(&self, peer: SocketAddr) -> Option<Tick> {
+    /// The peer's current tick, building its link if it has none. `None` means
+    /// the peer is left untouched.
+    pub(crate) fn begin(&self, peer: SocketAddr) -> Option<Moment> {
         let now = Instant::now();
         let mut core = lock(&self.shared.core);
         let p = core.link(peer, now)?;
         let elapsed = now.saturating_duration_since(p.link.origin).as_nanos();
-        Some(Tick(u64::try_from(elapsed).unwrap_or(u64::MAX)))
+        Some(Moment { tick: Tick(u64::try_from(elapsed).unwrap_or(u64::MAX)), at: now })
     }
 
     /// Decide about one datagram of this peer, count it and record it. `None`
@@ -462,6 +487,25 @@ impl ImpairHandle {
         Some(decision)
     }
 
+    /// How long the link takes to carry `wire_bytes`. `None` when no rate
+    /// model says.
+    pub(crate) fn airtime(
+        &self,
+        peer: SocketAddr,
+        dir: Direction,
+        wire_bytes: u32,
+        now: Tick,
+    ) -> Option<Duration> {
+        let core = lock(&self.shared.core);
+        let link = &core.peers.get(&peer)?.link;
+        let engine = match dir {
+            Direction::Downlink => &link.downlink,
+            Direction::Uplink => &link.uplink,
+        };
+        let rate = engine.bytes_per_second(now)?.max(1);
+        Some(Duration::from_nanos(u64::from(wire_bytes) * 1_000_000_000 / rate))
+    }
+
     /// The bound on held bytes for this peer and direction.
     pub(crate) fn queue_bytes(&self, peer: SocketAddr, dir: Direction) -> u64 {
         match lock(&self.shared.core).peers.get(&peer) {
@@ -473,6 +517,10 @@ impl ImpairHandle {
     /// Fold one release-path wake-up into the counters.
     pub(crate) fn record_release(&self, batch: u32, scheduled: Tick, observed: Tick) {
         self.shared.stats.record_release(batch, scheduled, observed);
+    }
+
+    pub(crate) fn record_send_error(&self) {
+        self.shared.send_errors.fetch_add(1, Relaxed);
     }
 
     /// Count a received datagram discarded because its peer's held queue was
@@ -697,7 +745,7 @@ mod tests {
         assert_eq!(handle.begin(p), None);
 
         handle.arm(every_third()).expect("a valid profile");
-        let tick = handle.begin(p).expect("armed");
+        let tick = handle.begin(p).expect("armed").tick;
         assert!(tick.0 < 1_000_000_000, "{tick:?}");
     }
 

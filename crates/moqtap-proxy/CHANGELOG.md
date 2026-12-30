@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking.** Requires `moqtap-client` 0.17.0 (was 0.13.0), whose types appear in this crate's API.
+- Requires `quinn-netem` 0.3.2 (was 0.3.1).
 
 ### Fixed
 

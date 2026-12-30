@@ -96,6 +96,9 @@ own documentation.
   wake latency is not invalid, only one whose fine structure this host cannot
   render, and refusing it would reject profiles deliverable on platforms nobody
   has measured.
+- After a stall the release path catches up at three times the schedule's
+  pace, in 12 KiB chunks per peer, so a late thread does not overflow the
+  receiver's socket buffer.
 - The release path reports its own batching — wake-ups taken, largest batch
   released — so a caller reading a release error can attribute it to the
   platform instead of guessing.
