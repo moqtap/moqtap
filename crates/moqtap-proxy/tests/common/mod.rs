@@ -219,6 +219,11 @@ pub async fn connect_client_windowed(
     (ep, conn)
 }
 
+/// The TLS server name the peer of a server-side connection sent.
+pub fn server_name(conn: &Connection) -> Option<String> {
+    conn.handshake_data()?.downcast::<quinn::crypto::rustls::HandshakeData>().ok()?.server_name
+}
+
 /// Wrap server-side quinn bi streams in moqtap framed helpers for the
 /// given draft.
 ///

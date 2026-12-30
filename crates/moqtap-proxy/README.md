@@ -80,6 +80,8 @@ Client ──QUIC/WT──▶ moqtap-proxy ──QUIC/WT──▶ Relay
 - Advertising ALPNs for every supported MoQT draft plus `h3` when `webtransport` is enabled
 - Self-signed certificate generation (behind `cert-gen` feature)
 - Connecting to upstream relays (QUIC or WebTransport), answering a WebTransport client only once its relay is reached
+- Passing a WebTransport client's `Origin` on to a WebTransport relay
+- Resolving a raw-QUIC relay's hostname and sending it as the TLS server name
 - Checking a WebTransport relay against certificate hashes, as a browser's `serverCertificateHashes` does
 - QUIC keep-alives on both legs, unless a transport profile sets its own
 - Stream-level forwarding (bidirectional, unidirectional, datagrams). On drafts

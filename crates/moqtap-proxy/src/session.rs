@@ -1,6 +1,7 @@
 //! Per-connection proxy session — forwards streams between client and relay.
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,9 @@ pub struct ProxySessionConfig {
     pub draft: DraftVersion,
     /// The transport type to use for the upstream connection.
     pub upstream_transport: UpstreamTransportType,
-    /// Upstream relay address (e.g., `"192.168.1.10:4443"` for QUIC).
+    /// Upstream relay as `host:port`, for a QUIC upstream. A hostname is
+    /// resolved when a session starts; the certificate is checked against it
+    /// and it is sent as the TLS server name. An IP address sends none.
     pub upstream_addr: String,
     /// Whether to skip TLS verification for the upstream connection.
     pub skip_upstream_cert_verify: bool,
@@ -454,6 +457,10 @@ impl ProxySession {
     }
 
     /// Run the proxy session with a WebTransport client connection.
+    ///
+    /// The connection no longer carries the client's request, so the relay is
+    /// sent neither its `Origin` nor its protocols;
+    /// [`ProxySession::run_webtransport_request`] sends both.
     #[cfg(feature = "webtransport")]
     pub async fn run_webtransport(
         &self,
@@ -469,6 +476,9 @@ impl ProxySession {
     /// refused with `404` when the relay cannot be reached, the session is
     /// closed or cancelled during the dial, or the session's draft or shaping
     /// profile is refused.
+    ///
+    /// A WebTransport relay is sent the client's `Origin` unchanged, or none
+    /// when the client sent none.
     ///
     /// With the `wt-protocol` feature the client's `WT-Available-Protocols`
     /// is offered to a WebTransport relay unchanged, the relay's
@@ -591,7 +601,7 @@ impl ProxySession {
         let mut inbox = self.control.as_ref().and_then(|c| c.take_inbox());
 
         let (client, relay) = match client {
-            ClientConn::Ready(client) => match self.dial(&client_alpn, None, &mut inbox).await {
+            ClientConn::Ready(client) => match self.dial(&client_alpn, &[], &mut inbox).await {
                 Some(Ok(upstream)) => (client, upstream.transport),
                 Some(Err(e)) => return Err(self.upstream_failed(e)),
                 None => {
@@ -602,13 +612,17 @@ impl ProxySession {
             #[cfg(feature = "webtransport")]
             ClientConn::Pending(request) => {
                 use moqtap_client::transport::webtransport::WebTransportTransport;
+                let mut fields = Vec::new();
+                if let Some(origin) = request.headers().get("origin") {
+                    fields.push(("origin", origin.clone()));
+                }
                 // Offered upstream only where the answer can be read back.
-                let offer = if cfg!(feature = "wt-protocol") {
-                    request.available_protocols().map(str::to_owned)
-                } else {
-                    None
-                };
-                let upstream = match self.dial(&client_alpn, offer.as_deref(), &mut inbox).await {
+                if cfg!(feature = "wt-protocol") {
+                    if let Some(offer) = request.available_protocols() {
+                        fields.push(("wt-available-protocols", offer.to_owned()));
+                    }
+                }
+                let upstream = match self.dial(&client_alpn, &fields, &mut inbox).await {
                     Some(Ok(upstream)) => upstream,
                     Some(Err(e)) => return Err(self.refuse(ClientConn::Pending(request), e).await),
                     None => {
@@ -971,7 +985,7 @@ impl ProxySession {
     async fn dial(
         &self,
         client_alpn: &[u8],
-        offer: Option<&str>,
+        fields: RequestFields<'_>,
         inbox: &mut Option<mpsc::Receiver<SessionCommand>>,
     ) -> Option<Result<Upstream, ProxyError>> {
         let closed = async {
@@ -988,7 +1002,7 @@ impl ProxySession {
             biased;
             _ = self.cancel.cancelled() => None,
             _ = closed => None,
-            dialled = self.connect_upstream(client_alpn, offer) => Some(dialled),
+            dialled = self.connect_upstream(client_alpn, fields) => Some(dialled),
         }
     }
 
@@ -1019,27 +1033,29 @@ impl ProxySession {
     async fn connect_upstream(
         &self,
         client_alpn: &[u8],
-        offer: Option<&str>,
+        fields: RequestFields<'_>,
     ) -> Result<Upstream, ProxyError> {
         let timeout_secs = self.config.upstream_connect_timeout_secs;
         if timeout_secs > 0 {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
-                self.connect_upstream_inner(client_alpn, offer),
+                self.connect_upstream_inner(client_alpn, fields),
             )
             .await
             .map_err(|_| {
                 ProxyError::UpstreamConnect(format!("connection timed out after {timeout_secs}s"))
             })?
         } else {
-            self.connect_upstream_inner(client_alpn, offer).await
+            self.connect_upstream_inner(client_alpn, fields).await
         }
     }
 
     async fn connect_upstream_inner(
         &self,
         client_alpn: &[u8],
-        #[cfg_attr(not(feature = "webtransport"), allow(unused_variables))] offer: Option<&str>,
+        #[cfg_attr(not(feature = "webtransport"), allow(unused_variables))] fields: RequestFields<
+            '_,
+        >,
     ) -> Result<Upstream, ProxyError> {
         // Resolved out here rather than inside the QUIC arm, and ahead of
         // every other refusal below, because naming both a raw config and a
@@ -1093,7 +1109,7 @@ impl ProxySession {
             #[cfg(feature = "webtransport")]
             UpstreamTransportType::WebTransport { url } => {
                 let url = url.clone();
-                self.connect_upstream_webtransport(&url, offer).await
+                self.connect_upstream_webtransport(&url, fields).await
             }
             #[cfg(not(feature = "webtransport"))]
             UpstreamTransportType::WebTransport { .. } => {
@@ -1115,10 +1131,10 @@ impl ProxySession {
         transport_config: Option<Arc<quinn::TransportConfig>>,
         client_alpn: &[u8],
     ) -> Result<Transport, ProxyError> {
-        let server_addr =
-            self.config.upstream_addr.parse().map_err(|e: std::net::AddrParseError| {
-                ProxyError::UpstreamConnect(e.to_string())
-            })?;
+        let timeout_secs = self.config.upstream_connect_timeout_secs;
+        let deadline =
+            (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
+        let (server_name, addrs) = resolve_upstream(&self.config.upstream_addr).await?;
 
         let mut tls_config = self.build_upstream_tls_config()?;
         tls_config.alpn_protocols = self.config.upstream_alpn(client_alpn);
@@ -1129,48 +1145,96 @@ impl ProxySession {
         if let Some(transport) = transport_config {
             client_config.transport_config(transport);
         }
+        self.dial_first_answering(addrs, &server_name, client_config, deadline).await
+    }
 
+    /// Dial `addrs` in order until one connects. An address that stays silent
+    /// gets an even share of the time left to `deadline`; without a deadline,
+    /// the connection's idle timeout ends it.
+    async fn dial_first_answering(
+        &self,
+        mut addrs: Vec<SocketAddr>,
+        server_name: &str,
+        client_config: quinn::ClientConfig,
+        deadline: Option<Instant>,
+    ) -> Result<Transport, ProxyError> {
         // A supplied socket replaces the bind, and nothing else: the same
         // client config, the same ALPN and the same `connect` follow. The
         // endpoint takes no `ServerConfig` on either branch — this one
         // only ever dials.
-        let mut endpoint = match &self.config.upstream_socket {
+        let supplied = match &self.config.upstream_socket {
             Some(socket) => {
+                let v4 = socket.local_addr().is_ok_and(|a| a.is_ipv4());
+                addrs.retain(|a| a.is_ipv4() || !v4);
                 let runtime = quinn::default_runtime().ok_or_else(|| {
                     ProxyError::UpstreamConnect("no async runtime found".to_string())
                 })?;
-                quinn::Endpoint::new_with_abstract_socket(
+                let endpoint = quinn::Endpoint::new_with_abstract_socket(
                     quinn::EndpointConfig::default(),
                     None,
                     Arc::clone(socket),
                     runtime,
                 )
-                .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?
+                .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?;
+                Some(endpoint)
             }
-            None => quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())
-                .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?,
+            None => None,
         };
-        endpoint.set_default_client_config(client_config);
 
-        let server_name =
-            self.config.upstream_addr.split(':').next().unwrap_or("localhost").to_string();
-
-        let conn = endpoint
-            .connect(server_addr, &server_name)
-            .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?
-            .await
-            .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?;
-
-        Ok(Transport::Quic(QuicTransport::new(conn)))
+        let mut failure =
+            format!("{} has no address this socket can reach", self.config.upstream_addr);
+        let count = addrs.len();
+        for (tried, addr) in addrs.into_iter().enumerate() {
+            let endpoint = match &supplied {
+                Some(endpoint) => endpoint.clone(),
+                None => {
+                    let bind: SocketAddr = match addr {
+                        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+                    };
+                    match quinn::Endpoint::client(bind) {
+                        Ok(endpoint) => endpoint,
+                        Err(e) => {
+                            failure = format!("{addr}: {e}");
+                            continue;
+                        }
+                    }
+                }
+            };
+            let connecting = match endpoint.connect_with(client_config.clone(), addr, server_name) {
+                Ok(connecting) => connecting,
+                Err(e) => {
+                    failure = format!("{addr}: {e}");
+                    continue;
+                }
+            };
+            // The caller's timeout ends the last attempt.
+            let left = (count - tried) as u32;
+            let connected = match deadline {
+                Some(deadline) if left > 1 => {
+                    let share = deadline.saturating_duration_since(Instant::now()) / left;
+                    match tokio::time::timeout(share, connecting).await {
+                        Ok(done) => done.map_err(|e| e.to_string()),
+                        Err(_) => Err("no answer".to_string()),
+                    }
+                }
+                _ => connecting.await.map_err(|e| e.to_string()),
+            };
+            match connected {
+                Ok(conn) => return Ok(Transport::Quic(QuicTransport::new(conn))),
+                Err(e) => failure = format!("{addr}: {e}"),
+            }
+        }
+        Err(ProxyError::UpstreamConnect(failure))
     }
 
-    /// Connect to the upstream relay via WebTransport, offering `offer` as
-    /// `WT-Available-Protocols` when there is one.
+    /// Connect to the upstream relay via WebTransport, adding `fields` to the
+    /// CONNECT request.
     #[cfg(feature = "webtransport")]
     async fn connect_upstream_webtransport(
         &self,
         url: &str,
-        offer: Option<&str>,
+        fields: RequestFields<'_>,
     ) -> Result<Upstream, ProxyError> {
         use moqtap_client::transport::webtransport::WebTransportTransport;
 
@@ -1200,11 +1264,10 @@ impl ProxySession {
         let endpoint = wtransport::Endpoint::client(builder.build())
             .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?;
 
-        let request = wtransport::endpoint::ConnectOptions::builder(url);
-        let request = match offer {
-            Some(offer) => request.add_header("wt-available-protocols", offer),
-            None => request,
-        };
+        let mut request = wtransport::endpoint::ConnectOptions::builder(url);
+        for (name, value) in fields {
+            request = request.add_header(name, value);
+        }
         let connection = endpoint
             .connect(request.build())
             .await
@@ -1242,6 +1305,27 @@ impl ProxySession {
             Ok(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
         }
     }
+}
+
+/// Header fields of the client's request to repeat in the relay's.
+type RequestFields<'a> = &'a [(&'static str, String)];
+
+/// Split `host:port` into the server name and the addresses to dial, IPv4
+/// first. The name of an IP address is the address, for which TLS sends no SNI.
+async fn resolve_upstream(addr: &str) -> Result<(String, Vec<SocketAddr>), ProxyError> {
+    if let Ok(literal) = addr.parse::<SocketAddr>() {
+        return Ok((literal.ip().to_string(), vec![literal]));
+    }
+    let host = match addr.rsplit_once(':') {
+        Some((host, _)) if !host.is_empty() => host.to_string(),
+        _ => return Err(ProxyError::UpstreamConnect(format!("{addr} is not host:port"))),
+    };
+    let mut resolved: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| ProxyError::UpstreamConnect(format!("could not resolve {addr}: {e}")))?
+        .collect();
+    resolved.sort_by_key(SocketAddr::is_ipv6);
+    Ok((host, resolved))
 }
 
 /// Where a session's client comes from.
@@ -7376,6 +7460,55 @@ mod tests {
         }
     }
 
+    /// The second address is dialled before the session's timeout runs out,
+    /// whether the session binds its own socket or is given one.
+    #[tokio::test]
+    async fn a_silent_address_leaves_time_for_the_next() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().expect("key");
+        let params = rcgen::CertificateParams::new(vec!["localhost".into()]).expect("params");
+        let cert = params.self_signed(&key).expect("self-sign");
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        let server = quinn::ServerConfig::with_single_cert(vec![cert.der().clone()], key.into())
+            .expect("server config");
+        let relay = quinn::Endpoint::server(server, "127.0.0.1:0".parse().expect("literal"))
+            .expect("bind the relay");
+        let live = relay.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            while let Some(incoming) = relay.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        conn.closed().await;
+                    }
+                });
+            }
+        });
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addrs = vec![silent.local_addr().expect("local_addr"), live];
+
+        let limit = Duration::from_secs(4);
+        for supplied in [false, true] {
+            let mut config =
+                ProxySessionConfig { skip_upstream_cert_verify: true, ..unroutable_config() };
+            if supplied {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+                let runtime = quinn::default_runtime().expect("under tokio");
+                config.upstream_socket = Some(runtime.wrap_udp_socket(socket).expect("wrap"));
+            }
+            let session = unroutable_session(config);
+            let tls = session.build_upstream_tls_config().expect("tls config");
+            let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic");
+            let dial = session.dial_first_answering(
+                addrs.clone(),
+                "localhost",
+                quinn::ClientConfig::new(Arc::new(tls)),
+                Some(Instant::now() + limit),
+            );
+            let dialled = tokio::time::timeout(limit, dial).await;
+            assert!(matches!(dialled, Ok(Ok(_))), "supplied socket: {supplied}");
+        }
+    }
+
     #[tokio::test]
     async fn an_upstream_leg_naming_both_a_config_and_a_profile_is_refused_before_it_dials() {
         let mut config = unroutable_config();
@@ -7383,7 +7516,7 @@ mod tests {
         config.upstream_transport_profile = Some(TransportProfile::default());
 
         let err = unroutable_session(config)
-            .connect_upstream(&[], None)
+            .connect_upstream(&[], &[])
             .await
             .err()
             .expect("a contradiction is not a connection");
@@ -7408,7 +7541,7 @@ mod tests {
         config.upstream_transport_profile = Some(TransportProfile::default());
 
         let err = unroutable_session(config)
-            .connect_upstream(&[], None)
+            .connect_upstream(&[], &[])
             .await
             .err()
             .expect("a contradiction is not a connection");
@@ -7425,7 +7558,7 @@ mod tests {
             Some(TransportProfile { initial_mtu: Some(900), ..Default::default() });
 
         let err = unroutable_session(config)
-            .connect_upstream(&[], None)
+            .connect_upstream(&[], &[])
             .await
             .err()
             .expect("an unhonourable profile is not a connection");
@@ -7450,7 +7583,7 @@ mod tests {
         config.upstream_installer = Some(Arc::new(CountingInstaller(Arc::clone(&builds))));
 
         let err = unroutable_session(config)
-            .connect_upstream(&[], None)
+            .connect_upstream(&[], &[])
             .await
             .err()
             .expect("the address is deliberately unparseable");

@@ -26,8 +26,11 @@ const PAYLOAD: &[u8] = b"through the routed session";
 /// What the relay saw of the request it was sent.
 #[derive(Debug, Clone, Default)]
 struct Seen {
+    server_name: Option<String>,
+    authority: String,
     path: String,
     offer: Option<String>,
+    origin: Option<String>,
 }
 
 /// A WebTransport relay that answers every request, optionally naming a
@@ -58,7 +61,15 @@ fn relay(
     idle: Option<Duration>,
 ) -> Relay {
     common::init_crypto();
-    let bind: SocketAddr = "127.0.0.1:0".parse().expect("literal");
+    relay_at("127.0.0.1:0".parse().expect("literal"), identity, answer, idle)
+}
+
+fn relay_at(
+    bind: SocketAddr,
+    identity: wtransport::Identity,
+    answer: Option<&'static str>,
+    idle: Option<Duration>,
+) -> Relay {
     let mut builder =
         wtransport::ServerConfig::builder().with_bind_address(bind).with_identity(identity);
     if idle.is_some() {
@@ -74,15 +85,22 @@ fn relay(
         loop {
             let incoming = endpoint.accept().await;
             let Ok(request) = incoming.await else { continue };
-            record.lock().expect("uncontended").push(Seen {
+            let seen = Seen {
+                server_name: None,
+                authority: request.authority().to_string(),
                 path: request.path().to_string(),
                 offer: request.headers().get("wt-available-protocols").cloned(),
-            });
+                origin: request.headers().get("origin").cloned(),
+            };
+            record.lock().expect("uncontended").push(seen);
             let accepted = match answer {
                 Some(p) => request.accept_with_headers([("wt-protocol", p)]).await,
                 None => request.accept().await,
             };
             if let Ok(conn) = accepted {
+                if let Some(seen) = record.lock().expect("uncontended").last_mut() {
+                    seen.server_name = common::server_name(conn.quic_connection());
+                }
                 let _ = tx.send(conn);
             }
         }
@@ -191,11 +209,19 @@ async fn connect(
     url: String,
     offer: Option<&str>,
 ) -> Result<wtransport::Connection, wtransport::error::ConnectingError> {
-    let request = wtransport::endpoint::ConnectOptions::builder(url);
-    let request = match offer {
-        Some(offer) => request.add_header("wt-available-protocols", offer),
-        None => request,
-    };
+    let fields: Vec<_> = offer.map(|o| ("wt-available-protocols", o)).into_iter().collect();
+    connect_with(endpoint, url, &fields).await
+}
+
+async fn connect_with(
+    endpoint: &wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>,
+    url: String,
+    fields: &[(&str, &str)],
+) -> Result<wtransport::Connection, wtransport::error::ConnectingError> {
+    let mut request = wtransport::endpoint::ConnectOptions::builder(url);
+    for (name, value) in fields {
+        request = request.add_header(name, value);
+    }
     tokio::time::timeout(TIMEOUT, endpoint.connect(request.build()))
         .await
         .expect("the client's connect finished")
@@ -496,6 +522,61 @@ async fn without_the_protocol_feature_no_offer_is_passed_on() {
     .expect("accepted");
     let _upstream = next_session(&mut relay).await;
     assert_eq!(relay.seen.lock().expect("uncontended")[0].offer, None);
+}
+
+// ── what identifies the client and the relay ───────────────────────────
+
+/// The client's `Origin` reaches the relay as sent, `null` included, and a
+/// client without one leaves the relay without one.
+#[tokio::test]
+async fn the_clients_origin_reaches_the_relay_and_none_is_invented() {
+    let (chain, key) = common::self_signed_localhost();
+    let mut relay = relay(identity(chain, key), None, None);
+    let proxy =
+        start_proxy(session_template(), None, Arc::new(route_by_path), Arc::new(NoOpProxyObserver))
+            .await;
+    let url = format!("https://{}/to/{}", proxy.addr, relay.addr.port());
+
+    for origin in [Some("https://player.example:8443"), Some("null"), None] {
+        let fields: Vec<_> = origin.map(|o| ("origin", o)).into_iter().collect();
+        let _conn = connect_with(&client(None), url.clone(), &fields).await.expect("accepted");
+        let _upstream = next_session(&mut relay).await;
+        let seen = relay.seen.lock().expect("uncontended").last().cloned().expect("recorded");
+        assert_eq!(seen.origin.as_deref(), origin);
+    }
+}
+
+/// A relay named by hostname gets it as the TLS server name and `:authority`,
+/// with the query kept. One named by address gets no server name.
+#[tokio::test]
+async fn the_relay_gets_its_hostname_and_the_whole_path() {
+    let bind = tokio::net::lookup_host("localhost:0")
+        .await
+        .expect("localhost resolves")
+        .next()
+        .expect("an address");
+    for host in ["localhost".to_string(), SocketAddr::new(bind.ip(), 1).to_string()] {
+        let host = host.strip_suffix(":1").unwrap_or(&host).to_string();
+        let (chain, key) = common::self_signed_localhost();
+        let mut relay = relay_at(bind, identity(chain, key), None, None);
+        let authority = format!("{host}:{}", relay.addr.port());
+        let url = format!("https://{authority}/moq/a%20b?token=x%2Fy&n=1");
+        let router = move |_: &RouteRequest<'_>, mut config: ProxySessionConfig| {
+            config.upstream_transport = UpstreamTransportType::WebTransport { url: url.clone() };
+            Ok(config)
+        };
+        let proxy =
+            start_proxy(session_template(), None, Arc::new(router), Arc::new(NoOpProxyObserver))
+                .await;
+        let _conn =
+            connect(&client(None), format!("https://{}/", proxy.addr), None).await.expect("served");
+        let _upstream = next_session(&mut relay).await;
+
+        let seen = relay.seen.lock().expect("uncontended")[0].clone();
+        assert_eq!(seen.server_name.as_deref(), (host == "localhost").then_some("localhost"));
+        assert_eq!(seen.authority, authority);
+        assert_eq!(seen.path, "/moq/a%20b?token=x%2Fy&n=1");
+    }
 }
 
 // ── certificate pins ───────────────────────────────────────────────────

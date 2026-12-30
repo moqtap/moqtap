@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-30
+
+### Changed
+
+- **Breaking.** Requires `moqtap-client` 0.17.0 (was 0.13.0), whose types appear in this crate's API.
+
+### Fixed
+
+- A WebTransport relay receives the client's `Origin`, which was dropped. No `Origin` is sent for a client that sent none.
+- A raw-QUIC `upstream_addr` can name a host, which failed with `invalid socket address syntax`; the hostname is sent as the TLS server name. An IPv6 address, which also failed, now connects.
+
 ## [0.15.0] - 2026-11-14
 
 ### Changed
