@@ -7,17 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-31
+
 ### Added
 
+- `ProxyEvent::ProtocolNotDecodable`: a WebTransport session that cannot be decoded is reported once and forwarded unread. Either the relay chose a protocol that names no MoQT draft, such as `moq-lite-07` (needs `wt-protocol`), or no protocol was named and the session does not open with a CLIENT_SETUP of drafts 07-14.
+- With `wt-protocol`, a WebTransport client of a raw-QUIC relay is answered with the draft the relay was dialled with, if it offered that draft. It was told no protocol.
 - A WebTransport upstream takes `upstream_transport_config`, `upstream_transport_profile` and `upstream_qlog` in full, and `ProxyControl::set_transport` no longer refuses that leg.
 
 ### Changed
 
+- A WebTransport session that cannot be decoded calls no hook and is not shaped; it was decoded as draft-14.
+- Over a WebTransport upstream, the first streams and datagrams of a session without a protocol are held for up to 2 s while the proxy finds out whether it is on drafts 07-14. A client of those drafts whose CLIENT_SETUP is not whole by then is no longer decoded. Held datagrams stay in the QUIC receive buffer, which drops the oldest when full.
 - Both kinds of upstream trust Mozilla's roots, the system's and `upstream_ca_certs`. A QUIC upstream did not trust the system's, nor a WebTransport one Mozilla's.
 - An upstream that refuses every protocol offered (TLS alert 120) ends the attempt; a QUIC upstream's other addresses were still tried.
 
 ### Fixed
 
+- On drafts 17-23, a unidirectional stream reset before its type was whole was forwarded as a finished one.
 - A WebTransport upstream ignored `upstream_ca_certs`.
 - A WebTransport upstream is tried at each of its addresses, IPv4 first, sharing `upstream_connect_timeout_secs`; only the first was dialled.
 - When no address of an upstream connects, the failure of one that answered is reported; a silent one turned it into a timeout.

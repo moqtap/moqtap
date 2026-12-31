@@ -81,6 +81,7 @@ Client ──QUIC/WT──▶ moqtap-proxy ──QUIC/WT──▶ Relay
 - Self-signed certificate generation (behind `cert-gen` feature)
 - Connecting to upstream relays (QUIC or WebTransport), answering a WebTransport client only once its relay is reached
 - Passing a WebTransport client's `Origin` on to a WebTransport relay
+- Forwarding unread a WebTransport session it cannot decode: the relay chose a protocol other than MoQT's, or none was named and no CLIENT_SETUP of drafts 07-14 opened the session within 2 s
 - Resolving a raw-QUIC relay's hostname and sending it as the TLS server name
 - Checking a WebTransport relay against certificate hashes, as a browser's `serverCertificateHashes` does
 - QUIC keep-alives on both legs, unless a transport profile sets its own
@@ -139,7 +140,7 @@ would otherwise parse, arm, report shaping and shape nothing.
 | `draft07` … `draft23` | no | One draft each, in both `moqtap-codec` and `moqtap-client` |
 | `cert-gen` | no | Self-signed certificate generation via `rcgen` |
 | `webtransport` | no | Enables the `h3` ALPN on the unified listener plus WebTransport upstream support via `wtransport` |
-| `wt-protocol` | no | Passes the client's `WT-Available-Protocols` to a WebTransport relay and the relay's `WT-Protocol` back; the session's draft follows it. Builds only with the patched `wtransport` in this repository's `vendor/` |
+| `wt-protocol` | no | Passes the client's `WT-Available-Protocols` to a WebTransport relay and the relay's `WT-Protocol` back; the session's draft follows it. A client of a raw-QUIC relay is answered with the configured draft, if it offered it. Builds only with the patched `wtransport` in this repository's `vendor/` |
 | `impair` | no | Arm and clear a datagram impairment on a leg's socket at runtime, below QUIC, through `quinn-netem` |
 | `serde` | no | `Serialize` and `Deserialize` on the configuration types, so a caller can read a shaping or transport profile from a file. No parser and no format: those are the caller's |
 | `qlog` | no | A QUIC-level capture per connection, written by quinn. Each leg config carries its own `QlogSpec` |

@@ -503,6 +503,522 @@ async fn protocols_are_copied_both_ways_and_name_the_draft() {
     assert_eq!(draft, DraftVersion::Draft16);
 }
 
+/// A session on a protocol that is not MoQT is forwarded byte for byte, with
+/// nothing read into it.
+#[cfg(feature = "wt-protocol")]
+#[tokio::test]
+async fn a_protocol_that_is_not_moqt_is_reported_once_and_forwarded_unread() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    let (chain, key) = common::self_signed_localhost();
+    let mut relay = relay(identity(chain, key), Some("\"moq-lite-07\""), None);
+    let observer = Arc::new(common::RecordingObserver::new());
+    let proxy =
+        start_proxy(session_template(), None, Arc::new(route_by_path), observer.clone()).await;
+    let conn = connect(
+        &client(None),
+        format!("https://{}/to/{}", proxy.addr, relay.addr.port()),
+        Some("\"moq-lite-07\", \"moqt-22\""),
+    )
+    .await
+    .expect("accepted");
+    let upstream = next_session(&mut relay).await;
+
+    for (from, to) in [(&conn, &upstream), (&upstream, &conn)] {
+        send_uni(from, PAYLOAD).await;
+        assert_eq!(read_uni(to).await, PAYLOAD);
+        for _ in 0..2 {
+            let (mut send, mut back) =
+                from.open_bi().await.expect("open_bi").await.expect("opened");
+            send.write_all(PAYLOAD).await.expect("write");
+            let (mut reply, mut recv) = tokio::time::timeout(TIMEOUT, to.accept_bi())
+                .await
+                .expect("a stream arrived")
+                .expect("accept_bi");
+            reply.write_all(PAYLOAD).await.expect("write");
+            let mut got = vec![0; PAYLOAD.len()];
+            for recv in [&mut recv, &mut back] {
+                recv.read_exact(&mut got).await.expect("read");
+                assert_eq!(got, PAYLOAD);
+            }
+        }
+        from.send_datagram(PAYLOAD).expect("sent");
+        let datagram = tokio::time::timeout(TIMEOUT, to.receive_datagram())
+            .await
+            .expect("a datagram arrived")
+            .expect("received");
+        assert_eq!(&datagram[..], PAYLOAD);
+    }
+
+    conn.close(0u32.into(), b"");
+    started_and_ended(&observer).await;
+    let events = observer.events();
+    let [ProxyEvent::SessionStarted { .. }, ProxyEvent::ProtocolNotDecodable { protocol, .. }, ProxyEvent::SessionEnded { .. }] =
+        &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(protocol.as_deref(), Some("moq-lite-07"));
+}
+
+/// SETUP as the first bytes of a draft-22 control stream.
+const SETUP_22: &[u8] = &[0xaf, 0x00, 0x00, 0x00];
+/// CLIENT_SETUP offering draft-14.
+const CLIENT_SETUP_14: &[u8] = &[
+    0x20, 0x00, 0x0d, 0x01, 0xc0, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x0e, 0x01, 0x02, 0x40, 0x64,
+];
+/// CLIENT_SETUP of draft-15, which offers no versions.
+const CLIENT_SETUP_15: &[u8] = &[0x20, 0x00, 0x04, 0x01, 0x02, 0x40, 0x64];
+/// A draft-14 SUBGROUP_HEADER and one object.
+const SUBGROUP_14: &[u8] = &[0x10, 0x01, 0x00, 0x80, 0x00, 0x01, b'x'];
+
+/// A session between a client that names no protocol and a relay that names
+/// none either.
+async fn unnamed_session() -> (
+    wtransport::Connection,
+    wtransport::Connection,
+    Arc<common::RecordingObserver>,
+    (Relay, Proxy, wtransport::Endpoint<wtransport::endpoint::endpoint_side::Client>),
+) {
+    let (chain, key) = common::self_signed_localhost();
+    let mut relay = relay(identity(chain, key), None, None);
+    let observer = Arc::new(common::RecordingObserver::new());
+    let proxy =
+        start_proxy(session_template(), None, Arc::new(route_by_path), observer.clone()).await;
+    let endpoint = client(None);
+    let url = format!("https://{}/to/{}", proxy.addr, relay.addr.port());
+    let conn = connect(&endpoint, url, None).await.expect("accepted");
+    let upstream = next_session(&mut relay).await;
+    (conn, upstream, observer, (relay, proxy, endpoint))
+}
+
+async fn send_bi(
+    conn: &wtransport::Connection,
+    payload: &[u8],
+) -> (wtransport::SendStream, wtransport::RecvStream) {
+    let (mut send, recv) = conn.open_bi().await.expect("open_bi").await.expect("opened");
+    send.write_all(payload).await.expect("write");
+    (send, recv)
+}
+
+/// Takes the next bidirectional stream, which must start with `want`.
+async fn expect_bi(
+    conn: &wtransport::Connection,
+    want: &[u8],
+) -> (wtransport::SendStream, wtransport::RecvStream) {
+    let (send, mut recv) = tokio::time::timeout(TIMEOUT, conn.accept_bi())
+        .await
+        .expect("a stream arrived")
+        .expect("accept_bi");
+    let mut got = vec![0; want.len()];
+    recv.read_exact(&mut got).await.expect("read");
+    assert_eq!(got, want);
+    (send, recv)
+}
+
+/// Runs `case` for each of `cases`, past those that fail, and names them.
+async fn every_case<C, F>(cases: impl IntoIterator<Item = C>, case: impl Fn(C) -> F)
+where
+    C: std::fmt::Debug + Copy,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut failed = Vec::new();
+    for this in cases {
+        if tokio::spawn(case(this)).await.is_err() {
+            failed.push(this);
+        }
+    }
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// First bytes no draft from 07 to 14 allows: the session is never decoded as
+/// one, and both sides get every byte.
+#[tokio::test]
+async fn a_client_whose_first_bytes_rule_out_drafts_07_to_14_is_forwarded_unread() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    let openings = ["SETUP", "a request", "CLIENT_SETUP without versions", "the relay"];
+    every_case(openings, |opening| async move {
+        let (conn, upstream, observer, _running) = unnamed_session().await;
+        match opening {
+            "SETUP" => {
+                send_uni(&conn, SETUP_22).await;
+                assert_eq!(read_uni(&upstream).await, SETUP_22);
+            }
+            "a request" => {
+                let _client = send_bi(&conn, &[0x03, 0x00, 0x00]).await;
+                let _relay = expect_bi(&upstream, &[0x03, 0x00, 0x00]).await;
+            }
+            "CLIENT_SETUP without versions" => {
+                let _client = send_bi(&conn, CLIENT_SETUP_15).await;
+                let _relay = expect_bi(&upstream, CLIENT_SETUP_15).await;
+            }
+            _ => {
+                send_uni(&upstream, SETUP_22).await;
+                assert_eq!(read_uni(&conn).await, SETUP_22);
+            }
+        }
+        send_uni(&upstream, PAYLOAD).await;
+        assert_eq!(read_uni(&conn).await, PAYLOAD, "{opening}");
+        let _client = send_bi(&conn, PAYLOAD).await;
+        let _relay = expect_bi(&upstream, PAYLOAD).await;
+
+        conn.close(0u32.into(), b"");
+        started_and_ended(&observer).await;
+        let events = observer.events();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    ProxyEvent::SessionStarted { .. },
+                    ProxyEvent::ProtocolNotDecodable { protocol: None, .. },
+                    ProxyEvent::SessionEnded { .. }
+                ]
+            ),
+            "{opening}: {events:?}"
+        );
+    })
+    .await;
+}
+
+/// The next stream, if it arrives, ends with a reset and its code. A reset may
+/// overtake the first bytes, and then nothing tells the peer of the stream.
+async fn expect_reset(accepted: impl std::future::Future<Output = wtransport::RecvStream>) {
+    let Ok(mut recv) = tokio::time::timeout(Duration::from_millis(500), accepted).await else {
+        return;
+    };
+    loop {
+        match recv.read(&mut [0; 8]).await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the reset became a FIN"),
+            Err(wtransport::error::StreamReadError::Reset(code)) => {
+                return assert_eq!(code, 7u32.into());
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+async fn expect_datagrams(conn: &wtransport::Connection, want: &[&[u8]]) {
+    for want in want {
+        let got = tokio::time::timeout(TIMEOUT, conn.receive_datagram())
+            .await
+            .expect("a datagram arrived")
+            .expect("received");
+        assert_eq!(&got[..], *want);
+    }
+}
+
+/// A page that is not MoQT gets everything across, in order and with its ends:
+/// at once if what it sends cannot be drafts 07-14, within 2 s if it could be.
+#[tokio::test]
+async fn a_page_that_is_not_moqt_waits_2_s_at_most_and_loses_nothing() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    /// Between the limit and nothing at all, with room for a loaded machine.
+    const AT_ONCE: Duration = Duration::from_millis(1500);
+    const LIMIT: Duration = Duration::from_millis(3500);
+
+    let openings = [
+        ("client datagrams", AT_ONCE),
+        ("relay datagrams", AT_ONCE),
+        ("a finished stream", AT_ONCE),
+        ("an empty stream", AT_ONCE),
+        ("a reset stream", AT_ONCE),
+        ("a finished unidirectional stream", AT_ONCE),
+        ("a stream like a CLIENT_SETUP, and datagrams", LIMIT),
+        ("a unidirectional stream like a subgroup, then more", LIMIT),
+    ];
+    every_case(openings, |(opening, within)| async move {
+        let (conn, upstream, observer, _running) = unnamed_session().await;
+        let started = std::time::Instant::now();
+        let three: [&[u8]; 3] = [b"one", b"two", b"three"];
+        match opening {
+            "client datagrams" | "relay datagrams" => {
+                let (from, to) = match opening {
+                    "client datagrams" => (&conn, &upstream),
+                    _ => (&upstream, &conn),
+                };
+                for payload in three {
+                    from.send_datagram(payload).expect("sent");
+                }
+                expect_datagrams(to, &three).await;
+            }
+            // 0x20 is the type of CLIENT_SETUP, and a space.
+            "a finished stream" | "an empty stream" => {
+                let payload: &[u8] = if opening == "an empty stream" { b"" } else { b" h" };
+                let (mut send, mut back) = send_bi(&conn, payload).await;
+                send.finish().await.expect("finish");
+                let (mut reply, mut recv) = expect_bi(&upstream, payload).await;
+                assert_eq!(recv.read(&mut [0; 8]).await.expect("a FIN"), None);
+                reply.write_all(PAYLOAD).await.expect("write");
+                reply.finish().await.expect("finish");
+                let mut got = vec![0; PAYLOAD.len()];
+                back.read_exact(&mut got).await.expect("read");
+                assert_eq!(got, PAYLOAD);
+                assert_eq!(back.read(&mut [0; 8]).await.expect("a FIN"), None);
+            }
+            "a reset stream" => {
+                let (mut send, _back) = send_bi(&conn, b" h").await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                send.reset(7u32.into()).expect("reset");
+                expect_reset(async { upstream.accept_bi().await.expect("accept_bi").1 }).await;
+            }
+            "a finished unidirectional stream" => {
+                // 0x40 opens a two-byte type.
+                send_uni(&conn, b"@").await;
+                assert_eq!(read_uni(&upstream).await, b"@");
+            }
+            "a stream like a CLIENT_SETUP, and datagrams" => {
+                let (mut first, _back) = send_bi(&conn, b" ").await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                for payload in three {
+                    conn.send_datagram(payload).expect("sent");
+                }
+                let _second = send_bi(&conn, b"second").await;
+                let (_reply, mut recv) = expect_bi(&upstream, b" ").await;
+                let _relay = expect_bi(&upstream, b"second").await;
+                expect_datagrams(&upstream, &three).await;
+                first.write_all(b"later").await.expect("write");
+                let mut got = [0; 5];
+                recv.read_exact(&mut got).await.expect("read");
+                assert_eq!(&got, b"later");
+            }
+            _ => {
+                for payload in [&[0x10][..], &[0x11, 2], &[0x12, 3]] {
+                    send_uni(&conn, payload).await;
+                }
+                for want in [&[0x10][..], &[0x11, 2], &[0x12, 3]] {
+                    assert_eq!(read_uni(&upstream).await, want);
+                }
+            }
+        }
+        let took = started.elapsed();
+        assert!(took < within, "{opening} took {took:?}");
+
+        // The session goes on, both ways.
+        for (from, to) in [(&conn, &upstream), (&upstream, &conn)] {
+            from.send_datagram(PAYLOAD).expect("sent");
+            expect_datagrams(to, &[PAYLOAD]).await;
+            let _from = send_bi(from, PAYLOAD).await;
+            let _to = expect_bi(to, PAYLOAD).await;
+        }
+        conn.close(0u32.into(), b"");
+        started_and_ended(&observer).await;
+        let events = observer.events();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    ProxyEvent::SessionStarted { .. },
+                    ProxyEvent::ProtocolNotDecodable { protocol: None, .. },
+                    ProxyEvent::SessionEnded { .. }
+                ]
+            ),
+            "{opening}: {events:?}"
+        );
+    })
+    .await;
+}
+
+/// A draft the relay settled leaves nothing to find out, so a CLIENT_SETUP that
+/// takes longer than the 2 s limit is decoded.
+#[tokio::test]
+async fn a_slow_client_setup_is_decoded_on_a_known_draft() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    let relays: &[&str] = if cfg!(feature = "wt-protocol") {
+        &["raw QUIC", "WebTransport on moq-00"]
+    } else {
+        &["raw QUIC"]
+    };
+    every_case(relays.iter().copied(), |kind| async move {
+        let (chain, key) = common::self_signed_localhost();
+        let (quic, quic_addr) = common::spawn_quic_server(&[b"moq-00"]);
+        let relay = relay(identity(chain, key), Some("\"moq-00\""), None);
+        let observer = Arc::new(common::RecordingObserver::new());
+        let (template, port, offer) = match kind {
+            "raw QUIC" => (UpstreamTransportType::Quic, quic_addr.port(), None),
+            _ => (session_template().upstream_transport, relay.addr.port(), Some("\"moq-00\"")),
+        };
+        let template = ProxySessionConfig {
+            upstream_transport: template,
+            upstream_addr: quic_addr.to_string(),
+            ..session_template()
+        };
+        let router = move |request: &RouteRequest<'_>, config: ProxySessionConfig| match kind {
+            "raw QUIC" => Ok(config),
+            _ => route_by_path(request, config),
+        };
+        let held = tokio::spawn(async move {
+            let conn = quic.accept().await?.await.ok()?;
+            conn.closed().await;
+            Some(())
+        });
+        let proxy = start_proxy(template, None, Arc::new(router), observer.clone()).await;
+        let url = format!("https://{}/to/{port}", proxy.addr);
+        let conn = connect(&client(None), url, offer).await.expect("accepted");
+
+        let (mut send, _recv) = send_bi(&conn, &CLIENT_SETUP_14[..1]).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        send.write_all(&CLIENT_SETUP_14[1..]).await.expect("write");
+        let started = std::time::Instant::now();
+        let decoded = |events: &[ProxyEvent]| {
+            events.iter().any(|e| matches!(e, ProxyEvent::SetupMessage { .. }))
+        };
+        while !decoded(&observer.events()) {
+            assert!(started.elapsed() < Duration::from_secs(3), "{:?}", observer.events());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        held.abort();
+    })
+    .await;
+}
+
+/// Datagrams that arrive while the draft is open are bounded, and the newest
+/// are kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_datagram_flood_while_the_draft_is_open_is_bounded() {
+    const SENT: u32 = 8000;
+    /// QUIC's receive buffer is 1.25 MB.
+    const BOUND: usize = 1_500_000;
+
+    let (chain, key) = common::self_signed_localhost();
+    let mut relay = relay(identity(chain, key), None, None);
+    // Room for all of it, so only what the proxy holds is measured.
+    let mut upstream = quinn::TransportConfig::default();
+    upstream.datagram_send_buffer_size(64 << 20);
+    let template = ProxySessionConfig {
+        upstream_transport_config: Some(Arc::new(upstream)),
+        ..session_template()
+    };
+    let proxy =
+        start_proxy(template, None, Arc::new(route_by_path), Arc::new(NoOpProxyObserver)).await;
+    let endpoint = client(None);
+    let url = format!("https://{}/to/{}", proxy.addr, relay.addr.port());
+    let conn = connect(&endpoint, url, None).await.expect("accepted");
+    let upstream = next_session(&mut relay).await;
+
+    let _stream = send_bi(&conn, b" ").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut payload = [0u8; 1000];
+    for n in 0..SENT {
+        payload[..4].copy_from_slice(&n.to_be_bytes());
+        conn.send_datagram(payload).expect("sent");
+        if n % 200 == 199 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let (mut bytes, mut last) = (0, 0);
+    while let Ok(got) =
+        tokio::time::timeout(Duration::from_secs(3), upstream.receive_datagram()).await
+    {
+        let got = got.expect("received");
+        bytes += got.len();
+        last = u32::from_be_bytes(got[..4].try_into().expect("4 bytes"));
+    }
+    assert!(bytes < BOUND, "{bytes} bytes were held");
+    assert!(last >= SENT - 100, "the newest datagram through was {last}");
+}
+
+/// Gone right after its first bytes, a client still settles its draft.
+#[tokio::test]
+async fn a_client_gone_after_its_first_bytes_is_not_misread() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    for lifetime in [0, 1, 5, 20] {
+        let (conn, _upstream, observer, _running) = unnamed_session().await;
+        send_uni(&conn, SETUP_22).await;
+        tokio::time::sleep(Duration::from_millis(lifetime)).await;
+        conn.close(0u32.into(), b"");
+        started_and_ended(&observer).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let events = observer.events();
+        let misread = events.iter().any(|e| matches!(e, ProxyEvent::ParseError { .. }));
+        assert!(!misread, "after {lifetime} ms: {events:?}");
+    }
+}
+
+/// CLIENT_SETUP with a version of drafts 07-14 is decoded, even when a data
+/// stream overtakes it.
+#[tokio::test]
+async fn a_draft_14_client_without_protocols_is_decoded() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    let (conn, upstream, observer, _running) = unnamed_session().await;
+    send_uni(&conn, SUBGROUP_14).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _client = send_bi(&conn, CLIENT_SETUP_14).await;
+    let _relay = expect_bi(&upstream, CLIENT_SETUP_14).await;
+    assert_eq!(read_uni(&upstream).await, SUBGROUP_14);
+
+    conn.close(0u32.into(), b"");
+    started_and_ended(&observer).await;
+    let events = observer.events();
+    let has = |what: &dyn Fn(&ProxyEvent) -> bool| events.iter().any(what);
+    assert!(has(&|e| matches!(e, ProxyEvent::SetupMessage { .. })), "{events:?}");
+    assert!(has(&|e| matches!(e, ProxyEvent::Object { .. })), "{events:?}");
+    assert!(!has(&|e| matches!(e, ProxyEvent::ProtocolNotDecodable { .. })), "{events:?}");
+    assert!(!has(&|e| matches!(e, ProxyEvent::ParseError { .. })), "{events:?}");
+}
+
+/// A stream reset before its type is whole does not reach the relay as a
+/// finished one.
+#[cfg(feature = "wt-protocol")]
+#[tokio::test]
+async fn a_stream_reset_before_its_type_is_not_finished() {
+    let (chain, key) = common::self_signed_localhost();
+    let mut relay = relay(identity(chain, key), Some("\"moqt-22\""), None);
+    let proxy =
+        start_proxy(session_template(), None, Arc::new(route_by_path), Arc::new(NoOpProxyObserver))
+            .await;
+    let url = format!("https://{}/to/{}", proxy.addr, relay.addr.port());
+    let conn = connect(&client(None), url, Some("\"moqt-22\"")).await.expect("accepted");
+    let upstream = next_session(&mut relay).await;
+
+    let mut send = conn.open_uni().await.expect("open_uni").await.expect("opened");
+    send.write_all(&SETUP_22[..1]).await.expect("write");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send.reset(7u32.into()).expect("reset");
+    expect_reset(async { upstream.accept_uni().await.expect("accept_uni") }).await;
+}
+
+/// A raw-QUIC relay runs the session on the configured draft, and the client
+/// is told so if it offered that draft.
+#[cfg(feature = "wt-protocol")]
+#[tokio::test]
+async fn a_client_of_a_raw_quic_relay_is_told_the_draft_it_offered() {
+    let (server, addr) = common::spawn_quic_server(&[b"moqt-22"]);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Some(incoming) = server.accept().await {
+            open.extend(incoming.await);
+        }
+    });
+    let template = ProxySessionConfig {
+        draft: DraftVersion::Draft22,
+        upstream_transport: UpstreamTransportType::Quic,
+        upstream_addr: addr.to_string(),
+        ..session_template()
+    };
+    let router = |_: &RouteRequest<'_>, config: ProxySessionConfig| Ok(config);
+    let proxy = start_proxy(template, None, Arc::new(router), Arc::new(NoOpProxyObserver)).await;
+    let endpoint = client(None);
+    for (offer, told) in [
+        (Some("\"moqt-22\""), true),
+        (Some("\"a, \\\"b\", \"moqt-18\";q=1 , \"moqt-22\";q=2"), true),
+        (Some("\"moqt-18\", \"moq-00\""), false),
+        (Some("\"x\\\"moqt-22\""), false),
+        (Some("moqt-22"), false),
+        (None, false),
+    ] {
+        let conn =
+            connect(&endpoint, format!("https://{}/", proxy.addr), offer).await.expect("accepted");
+        let answer = conn.connect_response().and_then(|r| r.get("wt-protocol")).map(str::to_owned);
+        assert_eq!(answer.as_deref(), told.then_some("\"moqt-22\""), "{offer:?}");
+    }
+}
+
 /// Without the protocol feature nothing is offered upstream and nothing is
 /// answered.
 #[cfg(not(feature = "wt-protocol"))]

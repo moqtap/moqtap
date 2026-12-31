@@ -90,6 +90,20 @@ pub enum ProxyEvent {
         client_transport: String,
     },
 
+    /// The session cannot be decoded, so it is forwarded unread: until
+    /// [`ProxyEvent::SessionEnded`] it reports nothing else, calls no hook and
+    /// is not shaped. Emitted at most once per session, and only for a
+    /// WebTransport client.
+    ProtocolNotDecodable {
+        /// The session identifier.
+        session_id: SessionId,
+        /// The relay's `WT-Protocol`, which names no MoQT draft. `None` when
+        /// nothing named a protocol and the client did not open the session
+        /// with a whole CLIENT_SETUP of drafts 07-14 within 2 s. Only those
+        /// say which draft they are.
+        protocol: Option<String>,
+    },
+
     /// A setup message (CLIENT_SETUP or SERVER_SETUP) was observed.
     SetupMessage {
         /// The session identifier.

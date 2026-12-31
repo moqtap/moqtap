@@ -1,5 +1,6 @@
 //! Per-connection proxy session — forwards streams between client and relay.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -461,7 +462,8 @@ impl ProxySession {
     /// With the `wt-protocol` feature the client's `WT-Available-Protocols`
     /// is offered to a WebTransport relay unchanged, the relay's
     /// `WT-Protocol` is returned to the client, and the session's draft
-    /// follows the protocol the relay chose.
+    /// follows the protocol the relay chose. A client of a raw-QUIC relay is
+    /// answered with the draft the relay was dialled with, if it offered it.
     #[cfg(feature = "webtransport")]
     pub async fn run_webtransport_request(
         &self,
@@ -578,6 +580,13 @@ impl ProxySession {
         // Taken before the dial so a close requested while it runs ends it.
         let mut inbox = self.control.as_ref().and_then(|c| c.take_inbox());
 
+        // The relay's protocol, when it is not one of MoQT's.
+        #[cfg_attr(not(feature = "webtransport"), allow(unused_mut))]
+        let mut unreadable: Option<String> = None;
+        // Whether the client was told a protocol, or its ALPN is one. Without
+        // either, nothing but its first bytes says what it speaks.
+        #[cfg_attr(not(feature = "webtransport"), allow(unused_mut))]
+        let mut named = matches!(&client, ClientConn::Ready(Transport::Quic(_)));
         let (client, relay) = match client {
             ClientConn::Ready(client) => match self.dial(&client_alpn, &[], &mut inbox).await {
                 Some(Ok(upstream)) => (client, upstream.transport),
@@ -620,10 +629,23 @@ impl ProxySession {
                         }
                     }
                 }
-                let headers = match &upstream.protocol {
+                #[cfg_attr(not(feature = "wt-protocol"), allow(unused_mut))]
+                let mut headers = match &upstream.protocol {
                     Some(p) => vec![("wt-protocol".to_string(), p.raw.clone())],
                     None => Vec::new(),
                 };
+                // A raw-QUIC relay answered with its ALPN instead: the draft
+                // it was dialled with.
+                #[cfg(feature = "wt-protocol")]
+                if matches!(upstream.transport, Transport::Quic(_)) {
+                    let alpn = draft.quic_alpn();
+                    let offer = request.available_protocols().unwrap_or_default();
+                    if offers_protocol(offer, alpn) {
+                        let name = String::from_utf8_lossy(alpn);
+                        headers.push(("wt-protocol".to_string(), format!("\"{name}\"")));
+                    }
+                }
+                named = !headers.is_empty();
                 let conn = match request.accept(headers).await {
                     Ok(conn) => conn,
                     Err(e) => {
@@ -632,19 +654,54 @@ impl ProxySession {
                     }
                 };
                 if let Some(name) = upstream.protocol.and_then(|p| p.name) {
-                    client_alpn = name.into_bytes();
+                    if DraftVersion::ALL.iter().any(|d| d.quic_alpn() == name.as_bytes()) {
+                        client_alpn = name.into_bytes();
+                    } else {
+                        unreadable = Some(name);
+                    }
                 }
                 (Transport::WebTransport(WebTransportTransport::new(conn)), upstream.transport)
             }
         };
 
-        let client = Arc::new(client);
-        let relay = Arc::new(relay);
+        let client = Arc::new(Peer::new(client));
+        let relay = Arc::new(Peer::new(relay));
+
+        let mut readable = unreadable.is_none();
+        // A raw-QUIC relay took the ALPN of the draft it was dialled with.
+        let undecided = readable
+            && !named
+            && !matches!(relay.transport, Transport::Quic(_))
+            && !Self::draft_is_fixed(&client_alpn)
+            && self.initial_draft(&client_alpn).number() <= 14;
+        if undecided {
+            let not_moq_00 = tokio::select! {
+                biased;
+                () = self.cancelled_or_closed(&mut inbox) => {
+                    let ended = "cancelled before the client sent anything";
+                    return self.close_unforwarded(&client, &relay, &closer, ended);
+                }
+                not_moq_00 = has_no_moq_00_setup(&client, &relay) => not_moq_00,
+            };
+            readable = !not_moq_00;
+        }
 
         let mut tasks: JoinSet<Result<(), ProxyError>> = JoinSet::new();
 
-        let initial_draft = self.initial_draft(&client_alpn);
-        let draft_is_fixed = Self::draft_is_fixed(&client_alpn);
+        if !readable && self.observer.wants_events() {
+            self.observer.on_event(&ProxyEvent::ProtocolNotDecodable {
+                session_id: self.session_id,
+                protocol: unreadable,
+            });
+        }
+
+        // An unreadable session never asks what its draft is. The default's
+        // control plane is not on unidirectional streams, which leaves those
+        // unclassified.
+        let (initial_draft, draft_is_fixed) = match readable {
+            true => (self.initial_draft(&client_alpn), Self::draft_is_fixed(&client_alpn)),
+            false => (crate::capability::DEFAULT_DRAFT, true),
+        };
         // One cell, shared by every task below. Built here because this is
         // where the tasks are: the control stream learns the draft and the
         // data, datagram and request tasks have to agree with it, and they
@@ -670,9 +727,9 @@ impl ProxySession {
         // produces: a configured profile has to arm framing on its own,
         // with `Interest::NONE` and no observer, or the user gets a byte
         // pump and a green run.
-        let interest = self.hook.interest();
-        let observer_enabled = self.observer.wants_events();
-        let shaping_enabled = self.config.shape.is_some();
+        let interest = if readable { self.hook.interest() } else { Interest::NONE };
+        let observer_enabled = readable && self.observer.wants_events();
+        let shaping_enabled = readable && self.config.shape.is_some();
         let objects_enabled =
             observer_enabled || interest.contains(Interest::OBJECTS) || shaping_enabled;
         let object_hook = interest.contains(Interest::OBJECTS);
@@ -718,7 +775,7 @@ impl ProxySession {
                 // Wrapped rather than held directly because a proxy can replace
                 // its profile while this session runs; see [`SessionShaper`] for
                 // what that costs and where the replacement is allowed to land.
-                shape: self.config.shape.clone().map(|p| {
+                shape: self.config.shape.clone().filter(|_| readable).map(|p| {
                     Arc::new(SessionShaper::new(p, self.control.as_ref().map(|c| c.plane())))
                 }),
                 control_mutation,
@@ -814,7 +871,18 @@ impl ProxySession {
         // relay is meant to decode — `Leg::Upstream`, the `upstream_leg` —
         // is written by the pipe forwarding *from* the client, so it goes
         // to the client-to-relay loop.
-        let (client_uni_leg, relay_uni_leg) = if control_plane_is_unidirectional(initial_draft) {
+        let (client_uni_leg, relay_uni_leg) = if !readable {
+            for (source, dest, side) in [
+                (Arc::clone(&client), Arc::clone(&relay), ProxySide::ClientToProxy),
+                (Arc::clone(&relay), Arc::clone(&client), ProxySide::RelayToProxy),
+            ] {
+                let ctx = base_ctx.clone();
+                tasks.spawn(async move {
+                    forward_undefined_bidi_streams(&source, &dest, side, &ctx).await
+                });
+            }
+            (None, None)
+        } else if control_plane_is_unidirectional(initial_draft) {
             for (source, dest, side) in [
                 (Arc::clone(&client), Arc::clone(&relay), ProxySide::ClientToProxy),
                 (Arc::clone(&relay), Arc::clone(&client), ProxySide::RelayToProxy),
@@ -966,6 +1034,16 @@ impl ProxySession {
         fields: RequestFields<'_>,
         inbox: &mut Option<mpsc::Receiver<SessionCommand>>,
     ) -> Option<Result<Upstream, ProxyError>> {
+        tokio::select! {
+            biased;
+            () = self.cancelled_or_closed(inbox) => None,
+            dialled = self.connect_upstream(client_alpn, fields) => Some(dialled),
+        }
+    }
+
+    /// Resolves when the session is cancelled, or asked to close before it
+    /// forwards anything.
+    async fn cancelled_or_closed(&self, inbox: &mut Option<mpsc::Receiver<SessionCommand>>) {
         let closed = async {
             // `None` from `recv` means every sender is gone; only a close ends
             // the wait.
@@ -977,11 +1055,29 @@ impl ProxySession {
             std::future::pending::<()>().await
         };
         tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => None,
-            _ = closed => None,
-            dialled = self.connect_upstream(client_alpn, fields) => Some(dialled),
+            () = self.cancel.cancelled() => {}
+            () = closed => {}
         }
+    }
+
+    /// End a session cancelled or closed after its relay answered and before
+    /// it forwarded anything.
+    fn close_unforwarded(
+        &self,
+        client: &Peer,
+        relay: &Peer,
+        closer: &SessionCloser,
+        otherwise: &str,
+    ) -> Result<(), ProxyError> {
+        if self.observer.wants_events() {
+            let reason = close_reason(closer).unwrap_or_else(|| otherwise.to_string());
+            self.observer
+                .on_event(&ProxyEvent::SessionEnded { session_id: self.session_id, reason });
+        }
+        let (code, reason) = closer.close_args();
+        client.close(code, &reason);
+        relay.close(code, &reason);
+        Ok(())
     }
 
     /// End a session cancelled or closed before its relay answered.
@@ -1492,6 +1588,305 @@ fn unquote_sf_string(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Whether a `WT-Available-Protocols` list has `name` in it. A list that is
+/// not well formed offers nothing.
+#[cfg(feature = "wt-protocol")]
+fn offers_protocol(offer: &str, name: &[u8]) -> bool {
+    let mut found = false;
+    let mut rest = offer.trim();
+    loop {
+        let Some(body) = rest.strip_prefix('"') else { return false };
+        let mut escaped = false;
+        let Some(end) = body.find(|c| {
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        }) else {
+            return false;
+        };
+        let item = &rest[..end + 2];
+        found |= unquote_sf_string(item).is_some_and(|p| p.as_bytes() == name);
+        // Parameters mean nothing here.
+        match body[end + 1..].split_once(',') {
+            Some((_, next)) => rest = next.trim_start(),
+            None => return found,
+        }
+    }
+}
+
+// ── A client that names no draft ────────────────────────────────
+
+/// One side of a session, with the streams and the datagram taken from it before
+/// forwarding started. They come first, in the order they arrived.
+struct Peer {
+    transport: Transport,
+    datagram: Mutex<Option<Bytes>>,
+    bi: Mutex<VecDeque<(SendStream, PeekedRecv)>>,
+    uni: Mutex<VecDeque<PeekedRecv>>,
+}
+
+impl Peer {
+    fn new(transport: Transport) -> Self {
+        Self { transport, datagram: Mutex::default(), bi: Mutex::default(), uni: Mutex::default() }
+    }
+
+    async fn accept_bi(&self) -> Result<(SendStream, PeekedRecv), TransportError> {
+        if let Some(held) = self.bi.lock().expect("never held across a panic").pop_front() {
+            return Ok(held);
+        }
+        let (send, recv) = self.transport.accept_bi().await?;
+        Ok((send, PeekedRecv::new(recv)))
+    }
+
+    async fn accept_uni(&self) -> Result<PeekedRecv, TransportError> {
+        if let Some(held) = self.uni.lock().expect("never held across a panic").pop_front() {
+            return Ok(held);
+        }
+        Ok(PeekedRecv::new(self.transport.accept_uni().await?))
+    }
+
+    async fn recv_datagram(&self) -> Result<Bytes, TransportError> {
+        if let Some(held) = self.datagram.lock().expect("never held across a panic").take() {
+            return Ok(held);
+        }
+        self.transport.recv_datagram().await
+    }
+
+    fn hold_datagram(&self, datagram: Bytes) {
+        *self.datagram.lock().expect("never held across a panic") = Some(datagram);
+    }
+
+    fn hold(&self, stream: Held) {
+        match stream {
+            Held::Bi(send, recv) => {
+                self.bi.lock().expect("never held across a panic").push_back((send, recv));
+            }
+            Held::Uni(recv) => {
+                self.uni.lock().expect("never held across a panic").push_back(recv);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for Peer {
+    type Target = Transport;
+
+    fn deref(&self) -> &Transport {
+        &self.transport
+    }
+}
+
+/// A stream taken from a [`Peer`] and not forwarded yet.
+enum Held {
+    Bi(SendStream, PeekedRecv),
+    Uni(PeekedRecv),
+}
+
+/// How long what a client sends first is held while it leaves the draft open.
+/// Drafts 07-14 and drafts 15-23 both settle it with their first message.
+const FIRST_BYTES_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the session has to be forwarded unread: nothing shows, in time, that
+/// it is on drafts 07-14. Nothing is forwarded meanwhile, and what was taken is
+/// left with its [`Peer`], unread. A client that sends nothing is waited for.
+///
+/// It is on one of them when the client's first bidirectional stream begins
+/// with a CLIENT_SETUP that names it. Any of these is certain proof that it is
+/// not:
+///
+/// - That stream begins with anything else, or ends first. draft-14 Section
+///   3.3, and identically drafts 07-13: "The first stream opened is a
+///   client-initiated bidirectional control stream where the endpoints exchange
+///   Setup messages". From draft-15 CLIENT_SETUP has no version list.
+/// - The relay opens a stream or sends a datagram before that CLIENT_SETUP
+///   reaches it, or the client sends a datagram with no such stream open.
+///   draft-14 Section 9.3, and identically drafts 07-13, on the Setup messages:
+///   they "allow the endpoints to establish the mutually supported version and
+///   agree on the initial configuration before any objects are exchanged".
+/// - A client's unidirectional stream begins with a type those drafts do not
+///   assign: draft-14 Section 10, "An endpoint that receives an unknown stream
+///   or datagram type MUST close the session". SETUP, which opens a control
+///   stream from draft-17, is one.
+async fn has_no_moq_00_setup(client: &Peer, relay: &Peer) -> bool {
+    // Fired once the answer is known, so every stream still being read is
+    // handed back.
+    let decided = CancellationToken::new();
+    let mut reading = JoinSet::new();
+    let mut taken = 0usize;
+    let mut control_stream = false;
+    let mut held = Vec::new();
+    let mut deadline = None;
+
+    // `None` when a side went away first.
+    let answer = loop {
+        let expired = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let stream = tokio::select! {
+            biased;
+            Some(read) = reading.join_next() => {
+                let Ok((order, stream, answer)) = read else { break None };
+                held.push((order, stream));
+                match answer {
+                    Some(_) => break answer,
+                    None => continue,
+                }
+            }
+            accepted = client.transport.accept_bi(), if !control_stream => match accepted {
+                Ok((send, recv)) => {
+                    control_stream = true;
+                    Held::Bi(send, PeekedRecv::new(recv))
+                }
+                Err(_) => break None,
+            },
+            accepted = client.transport.accept_uni() => match accepted {
+                Ok(recv) => Held::Uni(PeekedRecv::new(recv)),
+                Err(_) => break None,
+            },
+            accepted = relay.transport.accept_bi() => match accepted {
+                Ok((send, recv)) => {
+                    relay.hold(Held::Bi(send, PeekedRecv::new(recv)));
+                    break Some(true);
+                }
+                Err(_) => break None,
+            },
+            accepted = relay.transport.accept_uni() => match accepted {
+                Ok(recv) => {
+                    relay.hold(Held::Uni(PeekedRecv::new(recv)));
+                    break Some(true);
+                }
+                Err(_) => break None,
+            },
+            received = relay.transport.recv_datagram() => match received {
+                Ok(datagram) => {
+                    relay.hold_datagram(datagram);
+                    break Some(true);
+                }
+                Err(_) => break None,
+            },
+            // With a control stream still being read, datagrams wait in QUIC's
+            // receive buffer, which drops the oldest when full.
+            received = client.transport.recv_datagram(), if !control_stream => match received {
+                Ok(datagram) => {
+                    client.hold_datagram(datagram);
+                    break Some(true);
+                }
+                Err(_) => break None,
+            },
+            () = expired => break Some(true),
+        };
+        deadline.get_or_insert_with(|| tokio::time::Instant::now() + FIRST_BYTES_WAIT);
+        let (order, decided) = (taken, decided.clone());
+        taken += 1;
+        reading.spawn(async move {
+            let (stream, answer) = match stream {
+                Held::Bi(send, recv) => {
+                    let (recv, answer) = read_until(recv, &decided, control_rules_out).await;
+                    (Held::Bi(send, recv), answer)
+                }
+                Held::Uni(recv) => {
+                    let (recv, answer) = read_until(recv, &decided, uni_rules_out).await;
+                    (Held::Uni(recv), answer)
+                }
+            };
+            (order, stream, answer)
+        });
+    };
+
+    decided.cancel();
+    let mut answer = answer;
+    while let Some(read) = reading.join_next().await {
+        if let Ok((order, stream, late)) = read {
+            held.push((order, stream));
+            answer = answer.or(late);
+        }
+    }
+    // A client gone with its stream unfinished named nothing.
+    let sent_something = !held.is_empty();
+    held.sort_by_key(|(order, _)| *order);
+    for (_, stream) in held {
+        client.hold(stream);
+    }
+    answer.unwrap_or(sent_something)
+}
+
+/// What a stream's first bytes say about drafts 07-14.
+enum FirstBytes {
+    NeedMore,
+    RuledOut,
+    /// It is on one of them.
+    Named,
+    /// Nothing either way.
+    Open,
+}
+
+/// Read a stream until `judge` has an answer, it ends, or `decided` fires, and
+/// hand it back unread. `judge` is told whether the peer ended the stream.
+async fn read_until(
+    mut recv: PeekedRecv,
+    decided: &CancellationToken,
+    judge: fn(&[u8], Option<StreamEnd>) -> FirstBytes,
+) -> (PeekedRecv, Option<bool>) {
+    let mut head = BytesMut::new();
+    let mut buf = [0u8; 1024];
+    let answer = loop {
+        let read = tokio::select! {
+            biased;
+            read = recv.read(&mut buf) => read,
+            () = decided.cancelled() => break None,
+        };
+        let end = match read {
+            Ok(Some(n)) => {
+                head.extend_from_slice(&buf[..n]);
+                None
+            }
+            Ok(None) => Some(StreamEnd::Fin),
+            Err(TransportError::StreamReset(code)) => Some(StreamEnd::Reset { code }),
+            Err(_) => break None,
+        };
+        match judge(&head, end) {
+            FirstBytes::NeedMore if end.is_none() && head.len() < DETECT_BUF_MAX => {}
+            FirstBytes::NeedMore | FirstBytes::Open => break None,
+            FirstBytes::RuledOut => break Some(true),
+            FirstBytes::Named => break Some(false),
+        }
+    };
+    recv.unread(head.freeze());
+    (recv, answer)
+}
+
+/// The client's first bidirectional stream. Drafts 07-14 never end it (draft-14
+/// Section 3.3).
+fn control_rules_out(head: &[u8], end: Option<StreamEnd>) -> FirstBytes {
+    match peek_draft(head, ProxySide::ClientToProxy) {
+        DraftPeek::NeedMore if end.is_some() => FirstBytes::RuledOut,
+        DraftPeek::NeedMore => FirstBytes::NeedMore,
+        DraftPeek::Named(_) => FirstBytes::Named,
+        DraftPeek::NotSetup => FirstBytes::RuledOut,
+    }
+}
+
+/// A client's unidirectional stream. The types are the ones drafts 07-14
+/// assign between them: 0x04 and 0x05 (draft-08 Section 8), 0x08-0x0D
+/// (draft-11 Section 9), 0x10-0x1D (draft-14 Section 10).
+fn uni_rules_out(head: &[u8], end: Option<StreamEnd>) -> FirstBytes {
+    let whole = head.first().and_then(|&first| head.get(..varint_len(first)));
+    let Some(mut stream_type) = whole else {
+        // A reset can overtake the type; a FIN cannot.
+        return match end {
+            Some(StreamEnd::Fin) => FirstBytes::RuledOut,
+            _ => FirstBytes::NeedMore,
+        };
+    };
+    match VarInt::decode(&mut stream_type).map(VarInt::into_inner) {
+        Ok(0x04 | 0x05 | 0x08..=0x0D | 0x10..=0x1D) => FirstBytes::Open,
+        _ => FirstBytes::RuledOut,
+    }
 }
 
 // ── Forwarding helpers ──────────────────────────────────────────
@@ -2822,8 +3217,8 @@ async fn write_in_order(
 /// keys, so a `reset_stream` naming either control direction reaches the
 /// same task an injection would.
 async fn forward_control_stream(
-    client: &Transport,
-    relay: &Transport,
+    client: &Peer,
+    relay: &Peer,
     ctx: &ForwardCtx,
     client_leg: ControlLeg,
     upstream_leg: ControlLeg,
@@ -2879,7 +3274,7 @@ async fn forward_control_stream(
     let client_to_relay = tokio::spawn(async move {
         let _guard = client_guard;
         pipe_control(
-            PeekedRecv::new(client_recv),
+            client_recv,
             relay_send,
             ProxySide::ClientToProxy,
             client_key,
@@ -2933,8 +3328,8 @@ async fn forward_control_stream(
 /// On drafts 07-15 the streams it takes are forwarded unread by
 /// [`forward_undefined_bidi_streams`].
 async fn request_streams_beside_the_control_stream(
-    client: &Transport,
-    relay: &Transport,
+    client: &Peer,
+    relay: &Peer,
     ctx: &ForwardCtx,
 ) -> Result<(), ProxyError> {
     if !bidi_streams_carry_requests(ctx.draft.initial) {
@@ -2947,8 +3342,8 @@ async fn request_streams_beside_the_control_stream(
 /// one after the control stream on drafts 07-15. The relay answers them as
 /// its draft says.
 async fn forward_undefined_bidi_streams(
-    source: &Transport,
-    dest: &Transport,
+    source: &Peer,
+    dest: &Peer,
     side: ProxySide,
     ctx: &ForwardCtx,
 ) -> Result<(), ProxyError> {
@@ -2967,7 +3362,7 @@ async fn forward_undefined_bidi_streams(
         });
         let back_side = paired_ingress_side(side);
         for (recv, send, side) in
-            [(source_recv, dest_send, side), (dest_recv, source_send, back_side)]
+            [(source_recv, dest_send, side), (PeekedRecv::new(dest_recv), source_send, back_side)]
         {
             let key = ctx.mint_key(side);
             let (inbox, requests) = mpsc::channel(COMMAND_QUEUE_DEPTH);
@@ -2975,9 +3370,7 @@ async fn forward_undefined_bidi_streams(
             let ctx = ctx.clone();
             tokio::spawn(async move {
                 let _guard = guard;
-                let result =
-                    pipe_data_passthrough(PeekedRecv::new(recv), send, side, key, requests, &ctx)
-                        .await;
+                let result = pipe_data_passthrough(recv, send, side, key, requests, &ctx).await;
                 report_request_stream_end(result, side, &ctx);
             });
         }
@@ -3189,7 +3582,7 @@ enum UniStreamKind {
 /// other one. Answering `Control` on no evidence would hand the session's
 /// injection channel to a stream that carried nothing.
 async fn classify_uni_stream(
-    mut recv: RecvStream,
+    mut recv: PeekedRecv,
     draft: DraftVersion,
 ) -> (PeekedRecv, UniStreamKind) {
     let mut head: Vec<u8> = Vec::new();
@@ -3210,7 +3603,8 @@ async fn classify_uni_stream(
             _ => break UniStreamKind::Data,
         }
     };
-    (PeekedRecv::with_prefix(recv, Bytes::from(head)), kind)
+    recv.unread(Bytes::from(head));
+    (recv, kind)
 }
 
 /// A receive stream with bytes already taken off it.
@@ -3228,17 +3622,23 @@ struct PeekedRecv {
     /// Bytes taken off `inner` before it was handed over, not yet handed to
     /// a reader.
     prefix: Bytes,
+    /// The code of a reset `inner` has reported. It does so once, and a FIN
+    /// from then on.
+    reset: Option<u64>,
 }
 
 impl PeekedRecv {
     /// A stream nothing has been read from.
     fn new(inner: RecvStream) -> Self {
-        Self { inner, prefix: Bytes::new() }
+        Self { inner, prefix: Bytes::new(), reset: None }
     }
 
-    /// A stream `prefix` was read from, to be replayed before the rest.
-    fn with_prefix(inner: RecvStream, prefix: Bytes) -> Self {
-        Self { inner, prefix }
+    /// Put back bytes read from this stream, ahead of the rest.
+    fn unread(&mut self, head: Bytes) {
+        self.prefix = match self.prefix.is_empty() {
+            true => head,
+            false => [head, self.prefix.split_off(0)].concat().into(),
+        };
     }
 
     /// See [`RecvStream::stream_id`].
@@ -3258,7 +3658,14 @@ impl PeekedRecv {
             let _ = self.prefix.split_to(n);
             return Ok(Some(n));
         }
-        self.inner.read(buf).await
+        if let Some(code) = self.reset {
+            return Err(TransportError::StreamReset(code));
+        }
+        let read = self.inner.read(buf).await;
+        if let Err(TransportError::StreamReset(code)) = read {
+            self.reset = Some(code);
+        }
+        read
     }
 
     /// See [`RecvStream::received_reset`].
@@ -3331,8 +3738,8 @@ fn paired_ingress_side(side: ProxySide) -> ProxySide {
 /// kept — and it is what this crate's published capability table says
 /// happens, so it is left alone here rather than changed silently.
 async fn forward_request_streams(
-    source: &Transport,
-    dest: &Transport,
+    source: &Peer,
+    dest: &Peer,
     side: ProxySide,
     ctx: &ForwardCtx,
 ) -> Result<(), ProxyError> {
@@ -3387,7 +3794,7 @@ async fn forward_request_streams(
         tokio::spawn(async move {
             let _guard = forward_guard;
             let result = pipe_control(
-                PeekedRecv::new(source_recv),
+                source_recv,
                 dest_send,
                 side,
                 forward_key,
@@ -3711,7 +4118,7 @@ async fn write_with_injections(
     send: &mut SendStream,
     data: &[u8],
     split: Option<usize>,
-    injections: &mut std::collections::VecDeque<Bytes>,
+    injections: &mut VecDeque<Bytes>,
 ) -> Result<(), TransportError> {
     let Some(split) = split else {
         return send.write_all(data).await;
@@ -3825,7 +4232,7 @@ async fn pipe_control_passthrough(
     // are held until it says the stream is between messages; see
     // `ControlFrameWalker` for what it costs and what it cannot promise.
     let mut walker = ControlFrameWalker::new(ctx.draft());
-    let mut injections: std::collections::VecDeque<Bytes> = std::collections::VecDeque::new();
+    let mut injections: VecDeque<Bytes> = VecDeque::new();
     // Whether the request channel still has senders. It has one for as
     // long as this stream is registered, which is this task's whole life,
     // so the latch is a guard against a `None` that would otherwise make
@@ -4958,8 +5365,8 @@ fn control_event(
 /// header site is reached the peer stream exists there too and a reject
 /// there still resets it.
 async fn forward_uni_streams(
-    source: &Transport,
-    dest: Arc<Transport>,
+    source: &Peer,
+    dest: Arc<Peer>,
     side: ProxySide,
     ctx: &ForwardCtx,
     control: Option<ControlLeg>,
@@ -5136,7 +5543,7 @@ async fn forward_uni_streams(
                     let (recv, kind) = if control_plane_is_unidirectional(ctx.draft.initial) {
                         classify_uni_stream(recv, ctx.draft.initial).await
                     } else {
-                        (PeekedRecv::new(recv), UniStreamKind::Data)
+                        (recv, UniStreamKind::Data)
                     };
 
                     let result = match kind {
@@ -6539,8 +6946,8 @@ fn datagram_payload_start(header: &AnyDatagramHeader, len: usize, consumed: usiz
 /// compares a whole `Counters` and a byte pump, and this must not move
 /// either.
 async fn forward_datagrams(
-    source: &Transport,
-    dest: &Transport,
+    source: &Peer,
+    dest: &Peer,
     side: ProxySide,
     ctx: &ForwardCtx,
 ) -> Result<(), ProxyError> {
