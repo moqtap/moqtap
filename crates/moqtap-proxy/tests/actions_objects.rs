@@ -49,7 +49,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use moqtap_codec::version::{DraftVersion, VarIntEncoding};
@@ -925,15 +924,16 @@ impl Run {
     }
 }
 
-/// Forward `parts` on one unidirectional stream through a live proxy
+/// Forward `source` on one unidirectional stream through a live proxy
 /// session on `draft`, and report what the far end saw.
 ///
-/// `gap` is slept between parts, which is what lets a test put bytes on
-/// the wire *before* the decision that tears the stream down.
-async fn forward_parts(
+/// `then` is sent once the far end has read that many bytes, which is what
+/// lets a test have bytes arrive *before* the decision that tears the stream
+/// down.
+async fn forward_then(
     draft: DraftVersion,
-    parts: &[&[u8]],
-    gap: Duration,
+    source: &[u8],
+    then: Option<(usize, &[u8])>,
     chunk: usize,
     hook: Arc<dyn ProxyHook>,
 ) -> Run {
@@ -952,14 +952,18 @@ async fn forward_parts(
     );
 
     let relay_for_task = Arc::clone(&relay);
-    let uni = tokio::spawn(async move { relay_for_task.timed_uni().await });
+    let mut uni = Some(tokio::spawn(async move { relay_for_task.timed_uni().await }));
+    let mut rx = None;
 
     let (_client_ep, client_conn) = common::connect_client(proxy.addr, alpn).await;
     let mut send = client_conn.open_uni().await.expect("open_uni");
 
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 && !gap.is_zero() {
-            tokio::time::sleep(gap).await;
+    for (arrived, part) in [Some((0, source)), then].into_iter().flatten() {
+        if arrived > 0 {
+            let stream = forwarded_stream(draft, uni.take().expect("receiver task")).await;
+            let got = stream.wait_for_bytes(arrived).await.len();
+            assert!(got >= arrived, "[{draft}] {got} of {arrived} bytes arrived in time");
+            rx = Some(stream);
         }
         for piece in part.chunks(chunk.max(1)) {
             match send.write_all(piece).await {
@@ -974,10 +978,10 @@ async fn forward_parts(
     }
     let _ = send.finish();
 
-    let rx = tokio::time::timeout(common::TIMEOUT, uni)
-        .await
-        .unwrap_or_else(|_| panic!("[{draft}] the relay never saw the forwarded stream"))
-        .expect("join");
+    let rx = match rx {
+        Some(rx) => rx,
+        None => forwarded_stream(draft, uni.take().expect("receiver task")).await,
+    };
     let ending = rx.wait_for_ending().await;
     let bytes = rx.bytes();
 
@@ -990,9 +994,20 @@ async fn forward_parts(
     Run { bytes, ending, events, counters }
 }
 
+/// The stream `uni` accepts, or a panic when none arrives in time.
+async fn forwarded_stream(
+    draft: DraftVersion,
+    uni: tokio::task::JoinHandle<common::TimedReceiver>,
+) -> common::TimedReceiver {
+    tokio::time::timeout(common::TIMEOUT, uni)
+        .await
+        .unwrap_or_else(|_| panic!("[{draft}] the relay never saw the forwarded stream"))
+        .expect("join")
+}
+
 /// Forward one buffer through a live proxy session, 64 bytes at a time.
 async fn forward(draft: DraftVersion, source: &[u8], hook: Arc<dyn ProxyHook>) -> Run {
-    forward_parts(draft, &[source], Duration::ZERO, WRITE_CHUNK, hook).await
+    forward_then(draft, source, None, WRITE_CHUNK, hook).await
 }
 
 /// Assert `got` starts with `want`'s first `got.len()` bytes and is no
@@ -1329,7 +1344,7 @@ async fn elide_followed_by_an_oversized_object_keeps_ids_correct() {
         let stream = wire.subgroup_stream(&objects);
         let expected = wire.survivor_stream(&objects, &[1]);
 
-        let run = forward_parts(draft, &[&stream], Duration::ZERO, 8192, elide_hook(&[1])).await;
+        let run = forward_then(draft, &stream, None, 8192, elide_hook(&[1])).await;
 
         assert_eq!(run.ending, Ending::Fin, "[{draft}]");
         assert_eq!(run.bytes.len(), expected.len(), "[{draft}] survivor stream length");
@@ -1386,7 +1401,7 @@ async fn an_oversized_successor_whose_new_delta_needs_a_wider_varint() {
         assert_eq!(before[0], 9, "[{draft}] ID 200's original delta is one byte");
         assert_eq!(&after[..2], widened, "[{draft}] ID 200's new delta needs two bytes");
 
-        let run = forward_parts(draft, &[&stream], Duration::ZERO, 8192, elide_hook(&[3])).await;
+        let run = forward_then(draft, &stream, None, 8192, elide_hook(&[3])).await;
 
         assert_eq!(run.ending, Ending::Fin, "[{draft}]");
         assert_eq!(
@@ -1428,34 +1443,18 @@ async fn a_bypass_while_a_fixup_is_owed_resets_the_stream() {
         let expected = wire.survivor_stream(&objects, &[1]);
         let poison: &[u8] = if draft.uses_moqt_varint() { &[0xFFu8; 9] } else { &[0xFFu8; 8] };
 
-        // The poison arrives after a real pause, so the survivor bytes are
-        // on the wire before the decision that tears the stream down.
-        let run = forward_parts(
-            draft,
-            &[&stream, poison],
-            Duration::from_millis(200),
-            WRITE_CHUNK,
-            elide_hook(&[1]),
-        )
-        .await;
+        // The poison is sent once the survivor has arrived, so before the
+        // decision that tears the stream down.
+        let then = Some((expected.len(), poison));
+        let run = forward_then(draft, &stream, then, WRITE_CHUNK, elide_hook(&[1])).await;
 
         assert_eq!(
             run.ending,
             Ending::Reset(0x0),
             "[{draft}] a stranded fix-up must reset the destination"
         );
-        assert_prefix_of(draft, &run.bytes, &expected, "bytes before the reset");
-        // A prefix on its own admits the empty prefix, which every
-        // implementation satisfies. The deterministic half of the claim is
-        // proxy-side: both objects were framed, and the survivor's bytes
-        // were handed to the transport 200 ms before the reset, so
-        // something must have arrived.
+        assert_eq!(run.bytes, expected, "[{draft}] the survivor, and nothing after it");
         assert_eq!(run.framed_ids(), vec![0, 1], "[{draft}] both objects were addressed");
-        assert!(
-            !run.bytes.is_empty(),
-            "[{draft}] the survivor was written {:?} before the reset and must have arrived",
-            Duration::from_millis(200)
-        );
         let lost: Vec<_> = run
             .impairments()
             .iter()
@@ -1498,14 +1497,15 @@ async fn a_bypass_while_a_fetch_fixup_is_owed_resets_the_stream() {
         let stream = wire.inheriting_fetch_stream();
         let poison: &[u8] = if draft.uses_moqt_varint() { &[0xFFu8; 9] } else { &[0xFFu8; 8] };
 
-        let run = forward_parts(
-            draft,
-            &[&stream, poison],
-            Duration::from_millis(200),
-            WRITE_CHUNK,
-            elide_hook(&[2]),
-        )
-        .await;
+        // The two survivors are the stream's own bytes: nothing was removed
+        // in front of them, so neither is re-encoded.
+        let mut forwarded = wire.fetch_header();
+        for frame in &wire.inheriting_fetch_frames()[..2] {
+            forwarded.extend_from_slice(frame);
+        }
+
+        let then = Some((forwarded.len(), poison));
+        let run = forward_then(draft, &stream, then, WRITE_CHUNK, elide_hook(&[2])).await;
 
         assert_eq!(
             run.ending,
@@ -1513,18 +1513,7 @@ async fn a_bypass_while_a_fetch_fixup_is_owed_resets_the_stream() {
             "[{draft}] a stranded fetch fix-up must reset the destination"
         );
         assert_eq!(run.framed_ids(), vec![0, 1, 2], "[{draft}] all three objects were addressed");
-        // The two survivors are the stream's own bytes: nothing was removed
-        // in front of them, so neither is re-encoded.
-        let mut forwarded = wire.fetch_header();
-        for frame in &wire.inheriting_fetch_frames()[..2] {
-            forwarded.extend_from_slice(frame);
-        }
-        assert_prefix_of(draft, &run.bytes, &forwarded, "bytes before the reset");
-        assert!(
-            !run.bytes.is_empty(),
-            "[{draft}] the survivors were written {:?} before the reset and must have arrived",
-            Duration::from_millis(200)
-        );
+        assert_eq!(run.bytes, forwarded, "[{draft}] the two survivors, and nothing after them");
         let lost: Vec<_> = run
             .impairments()
             .iter()
@@ -1793,10 +1782,10 @@ async fn truncate_writes_a_bounded_prefix_and_then_resets_with_its_code() {
         let object_1 = wire.subgroup_object(Some(0), &objects[1]);
         ceiling.extend_from_slice(&object_1[..TRUNCATE_AT]);
 
-        let run = forward_parts(
+        let run = forward_then(
             draft,
-            &[&stream],
-            Duration::ZERO,
+            &stream,
+            None,
             WRITE_CHUNK,
             hook(|cx| {
                 if cx.meta.index_in_stream == 1 {
