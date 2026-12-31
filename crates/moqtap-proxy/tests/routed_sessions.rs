@@ -983,6 +983,54 @@ async fn a_stream_reset_before_its_type_is_not_finished() {
     expect_reset(async { upstream.accept_uni().await.expect("accept_uni") }).await;
 }
 
+/// A client closing its session cuts every open stream off, which is the end
+/// of the session and no failure of theirs.
+#[cfg(feature = "wt-protocol")]
+#[tokio::test]
+async fn streams_open_when_a_session_ends_are_not_errors() {
+    use moqtap_proxy::event::ProxyEvent;
+
+    let (chain, key) = common::self_signed_localhost();
+    let mut relay = relay(identity(chain, key), Some("\"moqt-22\""), None);
+    for closer in ["client", "relay"] {
+        let observer = Arc::new(common::RecordingObserver::new());
+        let proxy =
+            start_proxy(session_template(), None, Arc::new(route_by_path), observer.clone()).await;
+        let endpoint = client(None);
+        let url = format!("https://{}/to/{}", proxy.addr, relay.addr.port());
+        let conn = connect(&endpoint, url, Some("\"moqt-22\"")).await.expect("accepted");
+        let upstream = next_session(&mut relay).await;
+
+        let mut open = Vec::new();
+        for (from, to) in [(&conn, &upstream), (&upstream, &conn)] {
+            for head in [SETUP_22, &[0x10, 0x01, 0x00, 0x80]] {
+                let mut send = from.open_uni().await.expect("open_uni").await.expect("opened");
+                send.write_all(head).await.expect("write");
+                let mut recv = to.accept_uni().await.expect("accept_uni");
+                let mut got = vec![0; head.len()];
+                recv.read_exact(&mut got).await.expect("read");
+                open.push((send, recv));
+            }
+        }
+        let _client = send_bi(&conn, &[0x03]).await;
+        let _relay = expect_bi(&upstream, &[0x03]).await;
+
+        match closer {
+            "client" => conn.close(0u32.into(), b""),
+            _ => upstream.close(0u32.into(), b""),
+        }
+        started_and_ended(&observer).await;
+        // The streams end on their own tasks, after the session's.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let events = observer.events();
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, ProxyEvent::ParseError { .. } | ProxyEvent::Impairment { .. }))
+            .collect();
+        assert!(errors.is_empty(), "closed by the {closer}: {errors:?}");
+    }
+}
+
 /// A raw-QUIC relay runs the session on the configured draft, and the client
 /// is told so if it offered that draft.
 #[cfg(feature = "wt-protocol")]

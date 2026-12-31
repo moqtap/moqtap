@@ -858,7 +858,8 @@ pub enum ImpairmentKind {
     /// Two things produce it, and `error` says which:
     ///
     /// 1. a non-reset read failure on the source half, which is the last
-    ///    read that stream will ever do;
+    ///    read that stream will ever do. Not when either side's connection
+    ///    ended: that is [`ProxyEvent::SessionEnded`];
     /// 2. the drain window of a requested session close expiring while a
     ///    message was part-written — see
     ///    [`ProxyControl::close_session`](crate::control::ProxyControl::close_session).

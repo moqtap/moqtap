@@ -753,6 +753,7 @@ impl ProxySession {
         let base_ctx =
             ForwardCtx {
                 session_id: self.session_id,
+                peers: [Arc::clone(&client), Arc::clone(&relay)],
                 draft: Arc::clone(&session_draft),
                 draft_is_fixed,
                 observer: Arc::clone(&self.observer),
@@ -1668,6 +1669,16 @@ impl Peer {
             }
         }
     }
+
+    /// Whether the connection has ended, whichever side ended it.
+    async fn is_closed(&self) -> bool {
+        let Some(closed) = self.transport.closed() else { return false };
+        tokio::select! {
+            biased;
+            _ = closed => true,
+            () = std::future::ready(()) => false,
+        }
+    }
 }
 
 impl std::ops::Deref for Peer {
@@ -1676,6 +1687,15 @@ impl std::ops::Deref for Peer {
     fn deref(&self) -> &Transport {
         &self.transport
     }
+}
+
+async fn any_closed(peers: &[Arc<Peer>]) -> bool {
+    for peer in peers {
+        if peer.is_closed().await {
+            return true;
+        }
+    }
+    false
 }
 
 /// A stream taken from a [`Peer`] and not forwarded yet.
@@ -2215,6 +2235,8 @@ impl SessionDraft {
 #[derive(Clone)]
 struct ForwardCtx {
     session_id: SessionId,
+    /// Both sides, asked only whether they are still connected.
+    peers: [Arc<Peer>; 2],
     /// The draft this session frames with, shared by every task rather than
     /// copied into each — see [`SessionDraft`] for why that matters and for
     /// what settles it. Read through [`ForwardCtx::draft`], or through
@@ -2406,6 +2428,11 @@ impl ForwardCtx {
     /// transport stream id; see [`StreamKey`].
     fn mint_key(&self, side: ProxySide) -> StreamKey {
         StreamKey { side, id: self.next_stream_id.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    /// Whether the session has ended, on either side or by this proxy.
+    async fn session_is_over(&self) -> bool {
+        self.cancel.is_cancelled() || any_closed(&self.peers).await
     }
 
     /// Emit a proxy event only if the observer wants events.
@@ -2836,7 +2863,9 @@ async fn propagate_reset(
     }
 
     if st.is_control_stream {
-        report.impairment(ImpairmentKind::ControlStreamTruncated { error: err.to_string() });
+        if !ctx.session_is_over().await {
+            report.impairment(ImpairmentKind::ControlStreamTruncated { error: err.to_string() });
+        }
         return;
     }
 
@@ -3371,7 +3400,9 @@ async fn forward_undefined_bidi_streams(
             tokio::spawn(async move {
                 let _guard = guard;
                 let result = pipe_data_passthrough(recv, send, side, key, requests, &ctx).await;
-                report_request_stream_end(result, side, &ctx);
+                if let Err(e) = result {
+                    report_stream_failure("request stream pipe", &e, side, &ctx).await;
+                }
             });
         }
     }
@@ -3802,7 +3833,9 @@ async fn forward_request_streams(
                 &forward_ctx,
             )
             .await;
-            report_request_stream_end(result, side, &forward_ctx);
+            if let Err(e) = result {
+                report_stream_failure("request stream pipe", &e, side, &forward_ctx).await;
+            }
         });
 
         let back_ctx = ctx.clone();
@@ -3817,28 +3850,29 @@ async fn forward_request_streams(
                 &back_ctx,
             )
             .await;
-            report_request_stream_end(result, back_side, &back_ctx);
+            if let Err(e) = result {
+                report_stream_failure("request stream pipe", &e, back_side, &back_ctx).await;
+            }
         });
     }
 }
 
-/// Report a request-stream pipe that ended badly, on the same terms
-/// [`forward_uni_streams`] reports one.
+/// Report a stream that failed in a session that goes on.
 ///
-/// An abnormal teardown is an ordinary protocol event: it was already
-/// mirrored onto the far side and already reported as
-/// [`ProxyEvent::StreamReset`], and repeating it as a `ParseError` would
-/// claim the codec failed on bytes that were forwarded.
-fn report_request_stream_end(result: Result<(), ProxyError>, side: ProxySide, ctx: &ForwardCtx) {
-    if let Err(e) = result {
-        if !is_mirrored_teardown(&e) {
-            ctx.emit(|| ProxyEvent::ParseError {
-                session_id: ctx.session_id,
-                side,
-                error: format!("request stream pipe: {e}"),
-            });
-        }
+/// A teardown the peer asked for was mirrored and reported as
+/// [`ProxyEvent::StreamReset`] already, and a stream cut off because its
+/// session ended is that end, which [`ProxyEvent::SessionEnded`] reports.
+async fn report_stream_failure(what: &str, e: &ProxyError, side: ProxySide, ctx: &ForwardCtx) {
+    if is_mirrored_teardown(e)
+        || (matches!(e, ProxyError::Transport(_)) && ctx.session_is_over().await)
+    {
+        return;
     }
+    ctx.emit(|| ProxyEvent::ParseError {
+        session_id: ctx.session_id,
+        side,
+        error: format!("{what}: {e}"),
+    });
 }
 
 /// Hand one control leg's requests to the stream that turned out to be that
@@ -5505,22 +5539,9 @@ async fn forward_uni_streams(
                             match dest.open_uni().await {
                                 Ok(send) => send,
                                 Err(e) => {
-                                    // The destination connection went away
-                                    // during the delay. The four other
-                                    // top-level tasks fail on it too and
-                                    // end the session; this is the
-                                    // diagnostic, reported through the same
-                                    // channel and with the same
-                                    // already-mirrored guard as a pipe
-                                    // failure.
                                     let e = ProxyError::from(e);
-                                    if !is_mirrored_teardown(&e) {
-                                        ctx.emit(|| ProxyEvent::ParseError {
-                                            session_id: ctx.session_id,
-                                            side,
-                                            error: format!("deferred uni stream open: {e}"),
-                                        });
-                                    }
+                                    let what = "deferred uni stream open";
+                                    report_stream_failure(what, &e, side, &ctx).await;
                                     return;
                                 }
                             }
@@ -5585,19 +5606,7 @@ async fn forward_uni_streams(
                     };
 
                     if let Err(e) = result {
-                        // An abnormal teardown is an ordinary protocol
-                        // event, already reported as `StreamReset` and
-                        // already mirrored onto the far side. Reporting
-                        // it again as `ParseError` would claim the codec
-                        // failed and that the bytes were still forwarded,
-                        // both of which are false.
-                        if !is_mirrored_teardown(&e) {
-                            ctx.emit(|| ProxyEvent::ParseError {
-                                session_id: ctx.session_id,
-                                side,
-                                error: format!("uni stream pipe: {e}"),
-                            });
-                        }
+                        report_stream_failure("uni stream pipe", &e, side, &ctx).await;
                     }
                 });
             }
@@ -7956,6 +7965,42 @@ mod tests {
         ) -> Result<quinn::TransportConfig, crate::transport::TransportProfileError> {
             self.0.fetch_add(1, Ordering::Relaxed);
             profile.into_config()
+        }
+    }
+
+    /// A stream that fails while both connections live has failed on its own;
+    /// once either is gone the session has ended.
+    #[tokio::test]
+    async fn a_session_is_over_once_either_side_is_gone() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let connection = || async {
+            let key = rcgen::KeyPair::generate().expect("key");
+            let params = rcgen::CertificateParams::new(vec!["localhost".into()]).expect("params");
+            let cert = params.self_signed(&key).expect("self-sign").der().clone();
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(cert.clone()).expect("root");
+            let server = quinn::ServerConfig::with_single_cert(vec![cert], key.into());
+            let bind: SocketAddr = "127.0.0.1:0".parse().expect("literal");
+            let server = quinn::Endpoint::server(server.expect("server config"), bind);
+            let server = server.expect("bind");
+            let mut client = quinn::Endpoint::client(bind).expect("bind");
+            let config = quinn::ClientConfig::with_root_certificates(Arc::new(roots));
+            client.set_default_client_config(config.expect("client config"));
+            let dial = client.connect(server.local_addr().expect("addr"), "localhost");
+            let accept = async { server.accept().await.expect("incoming").await };
+            let (near, far) = tokio::join!(dial.expect("connect"), accept);
+            let near = Transport::Quic(QuicTransport::new(near.expect("connected")));
+            (Arc::new(Peer::new(near)), far.expect("accepted"), (server, client))
+        };
+        for closed in 0..2 {
+            let (client, client_far, _a) = connection().await;
+            let (relay, relay_far, _b) = connection().await;
+            let peers = [client, relay];
+            assert!(!any_closed(&peers).await);
+            [client_far, relay_far][closed].close(0u32.into(), b"");
+            peers[closed].closed().expect("a transport that closes").await;
+            assert!(any_closed(&peers).await, "side {closed}");
         }
     }
 

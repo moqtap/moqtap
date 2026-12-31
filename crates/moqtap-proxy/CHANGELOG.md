@@ -19,11 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A WebTransport session that cannot be decoded calls no hook and is not shaped; it was decoded as draft-14.
 - Over a WebTransport upstream, the first streams and datagrams of a session without a protocol are held for up to 2 s while the proxy finds out whether it is on drafts 07-14. A client of those drafts whose CLIENT_SETUP is not whole by then is no longer decoded. Held datagrams stay in the QUIC receive buffer, which drops the oldest when full.
+- `ImpairmentKind::ControlStreamTruncated` no longer reports a control stream cut off by the end of its connection.
 - Both kinds of upstream trust Mozilla's roots, the system's and `upstream_ca_certs`. A QUIC upstream did not trust the system's, nor a WebTransport one Mozilla's.
 - An upstream that refuses every protocol offered (TLS alert 120) ends the attempt; a QUIC upstream's other addresses were still tried.
 
 ### Fixed
 
+- Streams still open when a session ends are no longer reported as `ParseError`.
 - On drafts 17-23, a unidirectional stream reset before its type was whole was forwarded as a finished one.
 - A WebTransport upstream ignored `upstream_ca_certs`.
 - A WebTransport upstream is tried at each of its addresses, IPv4 first, sharing `upstream_connect_timeout_secs`; only the first was dialled.

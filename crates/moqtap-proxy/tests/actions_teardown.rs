@@ -14,8 +14,8 @@
 //! separate functions with separate `propagate_reset` call sites.
 //! `a_non_reset_read_failure_on_the_control_stream_does_not_synthesize_a_reset`
 //! proves the control stream is exempt: MoQT treats a reset control stream as
-//! a session-level error, so the destination still FINs and the truncation is
-//! reported as `Impairment { ControlStreamTruncated }`.
+//! a session-level error, so the destination still FINs. The connection ended
+//! with it, so the session's end is the only report.
 //!
 //! **The two other propagation directions.** `proxy_reset.rs` covers
 //! `pipe_data` relay→client and both *client-initiated* control paths.
@@ -61,7 +61,7 @@ use moqtap_codec::version::DraftVersion;
 
 use moqtap_proxy::action::{Action, Interest, StreamEnd};
 use moqtap_proxy::capability::{ActionKind, Refusal, Site};
-use moqtap_proxy::event::{Effect, ImpairmentKind, ProxySide};
+use moqtap_proxy::event::{Effect, ImpairmentKind, ProxyEvent, ProxySide};
 use moqtap_proxy::hook::{FrameCtx, NoOpHook, ProxyHook, StreamCtx};
 use moqtap_proxy::observer::ProxyObserver;
 
@@ -504,8 +504,9 @@ async fn a_non_reset_read_failure_resets_a_framed_data_stream() {
 }
 
 /// The control stream is exempt: a non-reset read failure there must leave a
-/// FIN and one `Impairment { ControlStreamTruncated }`, because MoQT treats a
-/// reset control stream as a session-level error on every draft.
+/// FIN, because MoQT treats a reset control stream as a session-level error on
+/// every draft. The client is gone, so nothing but the session's end is
+/// reported.
 ///
 /// Run on both control pipes — `pipe_control_passthrough` and
 /// `pipe_control_mutating` are separate functions with their own
@@ -555,13 +556,10 @@ async fn control_truncation_case(mutating: bool) {
          violation on every draft — the destination must still FIN (after {rest} further bytes)"
     );
 
-    wait_for_event(&observer, |o| !control_truncations(o).is_empty()).await;
+    let ended = |e: &ProxyEvent| matches!(e, ProxyEvent::SessionEnded { .. });
+    wait_for_event(&observer, |o| o.events().iter().any(ended)).await;
     let truncations = control_truncations(&observer);
-    assert_eq!(
-        truncations.len(),
-        1,
-        "{label}: exactly one ControlStreamTruncated for the failing direction, got {truncations:?}"
-    );
+    assert!(truncations.is_empty(), "{label}: the session's end reported as {truncations:?}");
     assert!(
         stream_end_resets(&observer).is_empty(),
         "{label}: no reset may be synthesized on a control stream, got {:?}",
