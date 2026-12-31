@@ -65,7 +65,8 @@ pub struct ProxySessionConfig {
     pub upstream_addr: String,
     /// Whether to skip TLS verification for the upstream connection.
     pub skip_upstream_cert_verify: bool,
-    /// Custom CA certificates for the upstream connection (DER-encoded).
+    /// CA certificates (DER) to trust for the upstream connection beside the
+    /// system's and Mozilla's.
     pub upstream_ca_certs: Vec<Vec<u8>>,
     /// Timeout in seconds for the upstream connection attempt. 0 means no timeout.
     pub upstream_connect_timeout_secs: u64,
@@ -73,15 +74,12 @@ pub struct ProxySessionConfig {
     /// keep-alive, congestion control — applied to the upstream relay
     /// connection.
     ///
-    /// `None` leaves quinn's defaults in place. Ignored for WebTransport
-    /// upstreams, which build their endpoint through `wtransport`.
+    /// `None` leaves quinn's defaults in place.
     ///
     /// Setting this **and** `upstream_transport_profile` is refused when
     /// the session connects, with [`ProxyError::TransportConfigAndProfile`]
     /// naming [`Leg::Upstream`] — see that variant for why the two cannot
-    /// be merged. The refusal stands on a WebTransport upstream too, where
-    /// both fields would have been ignored: a contradiction reported on one
-    /// transport and swallowed on the other is worse than either answer.
+    /// be merged.
     pub upstream_transport_config: Option<Arc<quinn::TransportConfig>>,
     /// The same parameters as `upstream_transport_config`, as a value that
     /// can be written down, checked and stored.
@@ -96,10 +94,7 @@ pub struct ProxySessionConfig {
     /// `None` installs no profile: the leg then takes
     /// `upstream_transport_config` if it names one, and quinn's defaults
     /// otherwise. It is the *only* alternative to that field, never a
-    /// companion to it. Neither field is *installed* on a WebTransport
-    /// upstream, which builds its endpoint through `wtransport`; the
-    /// refusals above are answered there all the same, before the
-    /// transport is dispatched on.
+    /// companion to it.
     pub upstream_transport_profile: Option<TransportProfile>,
     /// How `upstream_transport_profile` becomes the config the relay leg
     /// installs.
@@ -156,21 +151,13 @@ pub struct ProxySessionConfig {
     /// session's dial takes it, which is the only shape in which a single
     /// writer belongs to a single connection.
     ///
-    /// Two consequences worth stating rather than discovering. A
-    /// [`TransparentProxy`](crate::proxy::TransparentProxy) rebuilds this
+    /// A [`TransparentProxy`](crate::proxy::TransparentProxy) rebuilds this
     /// config per accepted connection out of a shared template, so it cannot
     /// carry a spec at all — and rather than dropping the field and coming
     /// up, its `run` **refuses** a template that holds one, with
     /// [`ProxyError::QlogOnProxyTemplate`] naming [`Leg::Upstream`]. Capture
     /// a relay leg by driving [`ProxySession`] directly, one spec and one
-    /// writer per session. And a WebTransport upstream ignores this exactly as it
-    /// ignores `upstream_transport_config` — `wtransport` builds that
-    /// endpoint — which for a capture means a file that exists, parses,
-    /// names a qlog version and will never hold an event. There is no
-    /// refusal for it, because the step that builds the sink is the step
-    /// shared with the client leg, which has no upstream transport to
-    /// dispatch on. Capture the client leg instead — that endpoint is
-    /// always QUIC, even for a WebTransport client.
+    /// writer per session.
     ///
     /// [`ProxyError::TransportConfigAndQlog`]: crate::error::ProxyError::TransportConfigAndQlog
     /// [`ProxyError::QlogOnProxyTemplate`]: crate::error::ProxyError::QlogOnProxyTemplate
@@ -192,20 +179,11 @@ pub struct ProxySessionConfig {
     ///
     /// # A WebTransport upstream cannot honour this
     ///
-    /// `upstream_transport_config` above is *ignored* for WebTransport
-    /// upstreams, because `wtransport` builds their endpoint. A socket is
-    /// not: it is refused. Connecting with
+    /// `wtransport` binds that endpoint's socket itself. Connecting with
     /// [`UpstreamTransportType::WebTransport`] and a socket set returns
-    /// [`ProxyError::UpstreamSocketUnsupported`] and connects to nothing.
-    ///
-    /// The two are treated differently because the consequences of
-    /// ignoring them are. A dropped transport config yields quinn's
-    /// defaults — a connection that works, with windows the caller did not
-    /// pick. A dropped socket yields a relay leg that bypasses the
-    /// caller's shim entirely, so every impairment armed on it is reported
-    /// by the shim and applied to nothing, and the run looks clean because
-    /// it *is* clean. That failure is invisible from the outside, so it is
-    /// made loud here instead.
+    /// [`ProxyError::UpstreamSocketUnsupported`] and connects to nothing: a
+    /// dropped socket would be a relay leg that bypasses the caller's shim
+    /// entirely, with every impairment armed on it applied to nothing.
     ///
     /// # One socket, one session
     ///
@@ -1036,17 +1014,18 @@ impl ProxySession {
         fields: RequestFields<'_>,
     ) -> Result<Upstream, ProxyError> {
         let timeout_secs = self.config.upstream_connect_timeout_secs;
+        let answer = Answer::default();
         if timeout_secs > 0 {
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
-                self.connect_upstream_inner(client_alpn, fields),
+                self.connect_upstream_inner(client_alpn, fields, &answer),
             )
             .await
             .map_err(|_| {
-                ProxyError::UpstreamConnect(format!("connection timed out after {timeout_secs}s"))
+                answer_or(&answer, format!("connection timed out after {timeout_secs}s"))
             })?
         } else {
-            self.connect_upstream_inner(client_alpn, fields).await
+            self.connect_upstream_inner(client_alpn, fields, &answer).await
         }
     }
 
@@ -1056,28 +1035,11 @@ impl ProxySession {
         #[cfg_attr(not(feature = "webtransport"), allow(unused_variables))] fields: RequestFields<
             '_,
         >,
+        answer: &Answer,
     ) -> Result<Upstream, ProxyError> {
-        // Resolved out here rather than inside the QUIC arm, and ahead of
-        // every other refusal below, because naming both a raw config and a
-        // profile is a contradiction in what the caller wrote — it is not a
-        // fact about the transport they picked, and it is answerable
-        // without touching the network. A WebTransport upstream reaches
-        // this line too, where both fields would then be ignored: a
-        // contradiction reported on one transport and swallowed on the
-        // other would be a rule that holds only where someone happened to
-        // test it.
-        //
-        // A capture is the one thing this line has a side effect for. The
-        // sink is built here, which writes the capture's preamble, so a
-        // WebTransport upstream carrying a spec leaves a file that exists
-        // and holds no event — `wtransport` builds that endpoint and never
-        // sees the config the sink went on. That is documented on the field
-        // rather than refused, and this is the reason it cannot be refused
-        // cheaply: the step that builds the sink is the step shared with
-        // the client leg, which has no transport to dispatch on, and moving
-        // it below the match to gain one would take the contradiction check
-        // down there with it — where a WebTransport upstream would stop
-        // hearing about the pair it is being refused for today.
+        // Ahead of every refusal below: naming both a raw config and a
+        // profile is a contradiction in what the caller wrote, whatever the
+        // transport.
         let transport_config = transport::resolve(
             Leg::Upstream,
             self.config.upstream_transport_config.clone(),
@@ -1094,7 +1056,9 @@ impl ProxySession {
 
         match &self.config.upstream_transport {
             UpstreamTransportType::Quic => Ok(Upstream {
-                transport: self.connect_upstream_quic(transport_config, client_alpn).await?,
+                transport: self
+                    .connect_upstream_quic(transport_config, client_alpn, answer)
+                    .await?,
                 protocol: None,
             }),
             // Ahead of both `webtransport` arms on purpose: whether the
@@ -1109,7 +1073,7 @@ impl ProxySession {
             #[cfg(feature = "webtransport")]
             UpstreamTransportType::WebTransport { url } => {
                 let url = url.clone();
-                self.connect_upstream_webtransport(&url, fields).await
+                self.connect_upstream_webtransport(&url, fields, transport_config, answer).await
             }
             #[cfg(not(feature = "webtransport"))]
             UpstreamTransportType::WebTransport { .. } => {
@@ -1130,6 +1094,7 @@ impl ProxySession {
         &self,
         transport_config: Option<Arc<quinn::TransportConfig>>,
         client_alpn: &[u8],
+        answer: &Answer,
     ) -> Result<Transport, ProxyError> {
         let timeout_secs = self.config.upstream_connect_timeout_secs;
         let deadline =
@@ -1145,18 +1110,21 @@ impl ProxySession {
         if let Some(transport) = transport_config {
             client_config.transport_config(transport);
         }
-        self.dial_first_answering(addrs, &server_name, client_config, deadline).await
+        self.dial_first_answering(addrs, &server_name, client_config, deadline, answer).await
     }
 
     /// Dial `addrs` in order until one connects. An address that stays silent
     /// gets an even share of the time left to `deadline`; without a deadline,
-    /// the connection's idle timeout ends it.
+    /// the connection's idle timeout ends it. A relay that refuses every
+    /// protocol offered ends the attempt; any other failure moves on, and is
+    /// reported over a later address's silence.
     async fn dial_first_answering(
         &self,
         mut addrs: Vec<SocketAddr>,
         server_name: &str,
         client_config: quinn::ClientConfig,
         deadline: Option<Instant>,
+        answer: &Answer,
     ) -> Result<Transport, ProxyError> {
         // A supplied socket replaces the bind, and nothing else: the same
         // client config, the same ALPN and the same `connect` follow. The
@@ -1208,83 +1176,128 @@ impl ProxySession {
                     continue;
                 }
             };
-            // The caller's timeout ends the last attempt.
-            let left = (count - tried) as u32;
-            let connected = match deadline {
-                Some(deadline) if left > 1 => {
-                    let share = deadline.saturating_duration_since(Instant::now()) / left;
-                    match tokio::time::timeout(share, connecting).await {
-                        Ok(done) => done.map_err(|e| e.to_string()),
-                        Err(_) => Err("no answer".to_string()),
+            match within_share(deadline, count - tried, connecting).await {
+                Some(Ok(conn)) => return Ok(Transport::Quic(QuicTransport::new(conn))),
+                Some(Err(e)) => {
+                    failure = format!("{addr}: {e}");
+                    if protocols_refused(&e) {
+                        return Err(ProxyError::UpstreamConnect(failure));
+                    }
+                    if !matches!(e, quinn::ConnectionError::TimedOut) {
+                        note_answer(answer, &failure);
                     }
                 }
-                _ => connecting.await.map_err(|e| e.to_string()),
-            };
-            match connected {
-                Ok(conn) => return Ok(Transport::Quic(QuicTransport::new(conn))),
-                Err(e) => failure = format!("{addr}: {e}"),
+                None => failure = format!("{addr}: no answer"),
             }
         }
-        Err(ProxyError::UpstreamConnect(failure))
+        Err(answer_or(answer, failure))
     }
 
     /// Connect to the upstream relay via WebTransport, adding `fields` to the
-    /// CONNECT request.
+    /// CONNECT request. Addresses are dialled as [`Self::dial_first_answering`]
+    /// dials them; a relay that refuses the session request ends the attempt.
     #[cfg(feature = "webtransport")]
     async fn connect_upstream_webtransport(
         &self,
         url: &str,
         fields: RequestFields<'_>,
+        transport_config: Option<Arc<quinn::TransportConfig>>,
+        answer: &Answer,
     ) -> Result<Upstream, ProxyError> {
         use moqtap_client::transport::webtransport::WebTransportTransport;
+        use wtransport::error::ConnectingError;
 
-        let builder = wtransport::ClientConfig::builder().with_bind_default();
-        let hashes = &self.config.upstream_server_certificate_hashes;
-        let builder = if self.config.skip_upstream_cert_verify {
-            builder.with_no_cert_validation()
-        } else if !hashes.is_empty() {
-            builder.with_server_certificate_hashes(
-                hashes.iter().map(|h| wtransport::tls::Sha256Digest::new(*h)),
-            )
-        } else {
-            builder.with_native_certs()
-        };
-        let profile = self.config.upstream_transport_profile.as_ref();
-        let idle = profile.and_then(|p| p.max_idle_timeout);
-        let keep_alive = profile
-            .and_then(|p| p.keep_alive_interval)
-            .unwrap_or_else(|| transport::default_keep_alive(idle));
-        let mut builder =
-            builder.keep_alive_interval((!keep_alive.is_zero()).then_some(keep_alive));
-        if idle.is_some() {
-            builder = builder
-                .max_idle_timeout(idle)
-                .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?;
-        }
-        let endpoint = wtransport::Endpoint::client(builder.build())
-            .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?;
+        let timeout_secs = self.config.upstream_connect_timeout_secs;
+        let deadline =
+            (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
+        let (_, addrs) = resolve_upstream(&url_authority(url)?).await?;
+        let tls_config = self.build_webtransport_tls_config()?;
 
         let mut request = wtransport::endpoint::ConnectOptions::builder(url);
         for (name, value) in fields {
             request = request.add_header(name, value);
         }
-        let connection = endpoint
-            .connect(request.build())
-            .await
-            .map_err(|e| ProxyError::UpstreamConnect(e.to_string()))?;
+        let request = request.build();
 
-        #[cfg(feature = "wt-protocol")]
-        let protocol = connection
-            .connect_response()
-            .and_then(|r| r.get("wt-protocol"))
-            .map(|raw| NegotiatedProtocol { raw: raw.to_string(), name: unquote_sf_string(raw) });
-        #[cfg(not(feature = "wt-protocol"))]
-        let protocol = None;
+        let mut failure = format!("{url} has no address");
+        let count = addrs.len();
+        for (tried, addr) in addrs.into_iter().enumerate() {
+            let bind: SocketAddr = match addr {
+                SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+                SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+            };
+            let mut client_config = wtransport::ClientConfig::builder()
+                .with_bind_address(bind)
+                .with_custom_tls(tls_config.clone())
+                .dns_resolver(OneAddress(addr))
+                .build();
+            if let Some(transport) = &transport_config {
+                client_config.quic_config_mut().transport_config(Arc::clone(transport));
+            }
+            let endpoint = match wtransport::Endpoint::client(client_config) {
+                Ok(endpoint) => endpoint,
+                Err(e) => {
+                    failure = format!("{addr}: {e}");
+                    continue;
+                }
+            };
+            let connecting = endpoint.connect(request.clone());
+            let connection = match within_share(deadline, count - tried, connecting).await {
+                Some(Ok(connection)) => connection,
+                Some(Err(ConnectingError::ConnectionError(e))) => {
+                    failure = format!("{addr}: {e}");
+                    if webtransport_refused(&e) {
+                        return Err(ProxyError::UpstreamConnect(failure));
+                    }
+                    if !matches!(e, wtransport::error::ConnectionError::TimedOut) {
+                        note_answer(answer, &failure);
+                    }
+                    continue;
+                }
+                Some(Err(e)) => return Err(ProxyError::UpstreamConnect(e.to_string())),
+                None => {
+                    failure = format!("{addr}: no answer");
+                    continue;
+                }
+            };
 
-        Ok(Upstream {
-            transport: Transport::WebTransport(WebTransportTransport::new(connection)),
-            protocol,
-        })
+            #[cfg(feature = "wt-protocol")]
+            let protocol =
+                connection.connect_response().and_then(|r| r.get("wt-protocol")).map(|raw| {
+                    NegotiatedProtocol { raw: raw.to_string(), name: unquote_sf_string(raw) }
+                });
+            #[cfg(not(feature = "wt-protocol"))]
+            let protocol = None;
+
+            return Ok(Upstream {
+                transport: Transport::WebTransport(WebTransportTransport::new(connection)),
+                protocol,
+            });
+        }
+        Err(answer_or(answer, failure))
+    }
+
+    /// The TLS side of a WebTransport upstream: any certificate, the pinned
+    /// ones, or those [`Self::upstream_roots`] vouch for.
+    #[cfg(feature = "webtransport")]
+    fn build_webtransport_tls_config(&self) -> Result<rustls::ClientConfig, ProxyError> {
+        use wtransport::tls::client::{
+            build_default_tls_config, NoServerVerification, ServerHashVerification,
+        };
+
+        let hashes = &self.config.upstream_server_certificate_hashes;
+        let mut roots = rustls::RootCertStore::empty();
+        let verifier: Option<Arc<dyn rustls::client::danger::ServerCertVerifier>> =
+            if self.config.skip_upstream_cert_verify {
+                Some(Arc::new(NoServerVerification::new()))
+            } else if !hashes.is_empty() {
+                let hashes = hashes.iter().map(|h| wtransport::tls::Sha256Digest::new(*h));
+                Some(Arc::new(ServerHashVerification::new(hashes)))
+            } else {
+                roots = self.upstream_roots()?;
+                None
+            };
+        Ok(build_default_tls_config(Arc::new(roots), verifier))
     }
 
     /// Build a rustls `ClientConfig` for the upstream connection.
@@ -1295,15 +1308,94 @@ impl ProxySession {
                 .with_custom_certificate_verifier(Arc::new(SkipVerification))
                 .with_no_client_auth())
         } else {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            for der in &self.config.upstream_ca_certs {
-                roots
-                    .add(rustls::pki_types::CertificateDer::from(der.clone()))
-                    .map_err(|e| ProxyError::TlsConfig(format!("bad CA cert: {e}")))?;
-            }
-            Ok(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+            Ok(rustls::ClientConfig::builder()
+                .with_root_certificates(self.upstream_roots()?)
+                .with_no_client_auth())
         }
+    }
+
+    /// Mozilla's roots, the system's and `upstream_ca_certs`.
+    fn upstream_roots(&self) -> Result<rustls::RootCertStore, ProxyError> {
+        static SYSTEM: std::sync::OnceLock<Vec<rustls::pki_types::CertificateDer<'static>>> =
+            std::sync::OnceLock::new();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let system = SYSTEM.get_or_init(|| rustls_native_certs::load_native_certs().certs);
+        roots.add_parsable_certificates(system.iter().cloned());
+        for der in &self.config.upstream_ca_certs {
+            roots
+                .add(rustls::pki_types::CertificateDer::from(der.clone()))
+                .map_err(|e| ProxyError::TlsConfig(format!("bad CA cert: {e}")))?;
+        }
+        Ok(roots)
+    }
+}
+
+/// Await `connecting` for an even share of the time left to `deadline`, among
+/// the `left` addresses still to try. `None` when it is silent for that long.
+/// The caller's timeout ends the last attempt.
+async fn within_share<F: std::future::Future>(
+    deadline: Option<Instant>,
+    left: usize,
+    connecting: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) if left > 1 => {
+            let share = deadline.saturating_duration_since(Instant::now()) / left as u32;
+            tokio::time::timeout(share, connecting).await.ok()
+        }
+        _ => Some(connecting.await),
+    }
+}
+
+/// Why an address that answered was not connected to. Kept where the caller's
+/// timeout can read it, so that a silent address cannot hide it.
+type Answer = std::sync::Mutex<Option<String>>;
+
+fn note_answer(answer: &Answer, failure: &str) {
+    answer.lock().expect("dial answer").get_or_insert_with(|| failure.to_string());
+}
+
+fn answer_or(answer: &Answer, failure: String) -> ProxyError {
+    ProxyError::UpstreamConnect(answer.lock().expect("dial answer").take().unwrap_or(failure))
+}
+
+/// Whether the relay refused every protocol offered: TLS alert 120,
+/// `no_application_protocol`, as CRYPTO_ERROR 0x178 (RFC 9001 Section 8.1).
+fn protocols_refused(e: &quinn::ConnectionError) -> bool {
+    matches!(e, quinn::ConnectionError::ConnectionClosed(close)
+        if u64::from(close.error_code) == 0x178)
+}
+
+/// [`protocols_refused`] for a WebTransport dial, read from quinn's words: the
+/// published `wtransport` keeps the code private.
+#[cfg(feature = "webtransport")]
+fn webtransport_refused(e: &wtransport::error::ConnectionError) -> bool {
+    matches!(e, wtransport::error::ConnectionError::ConnectionClosed(close)
+        if close.to_string().contains("the cryptographic handshake failed: error 120"))
+}
+
+/// The `host:port` of an `https` URL, 443 unless it names a port.
+#[cfg(feature = "webtransport")]
+fn url_authority(url: &str) -> Result<String, ProxyError> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| ProxyError::UpstreamConnect(format!("invalid URL {url}: {e}")))?;
+    match (parsed.scheme(), parsed.host_str()) {
+        ("https", Some(host)) => Ok(format!("{host}:{}", parsed.port().unwrap_or(443))),
+        _ => Err(ProxyError::UpstreamConnect(format!("invalid URL {url}: expected https://"))),
+    }
+}
+
+/// Resolves every name to the one address being tried.
+#[cfg(feature = "webtransport")]
+#[derive(Debug)]
+struct OneAddress(SocketAddr);
+
+#[cfg(feature = "webtransport")]
+impl wtransport::config::DnsResolver for OneAddress {
+    fn resolve(&self, _host: &str) -> std::pin::Pin<Box<dyn wtransport::config::DnsLookupFuture>> {
+        let addr = self.0;
+        Box::pin(async move { Ok(Some(addr)) })
     }
 }
 
@@ -7498,11 +7590,13 @@ mod tests {
             let session = unroutable_session(config);
             let tls = session.build_upstream_tls_config().expect("tls config");
             let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic");
+            let answer = Answer::default();
             let dial = session.dial_first_answering(
                 addrs.clone(),
                 "localhost",
                 quinn::ClientConfig::new(Arc::new(tls)),
                 Some(Instant::now() + limit),
+                &answer,
             );
             let dialled = tokio::time::timeout(limit, dial).await;
             assert!(matches!(dialled, Ok(Ok(_))), "supplied socket: {supplied}");
@@ -7526,12 +7620,7 @@ mod tests {
         );
     }
 
-    /// The same contradiction, on a WebTransport upstream that would have
-    /// ignored both fields.
-    ///
-    /// Ignoring them is exactly why this matters: a rule enforced only on
-    /// the transport someone happened to test is a rule a caller finds out
-    /// about by changing an unrelated setting.
+    /// The same contradiction, on a WebTransport upstream.
     #[tokio::test]
     async fn the_refusal_does_not_depend_on_the_upstream_transport() {
         let mut config = unroutable_config();
@@ -7549,6 +7638,26 @@ mod tests {
             matches!(err, ProxyError::TransportConfigAndProfile { leg: Leg::Upstream }),
             "{err}"
         );
+    }
+
+    /// Both dials take their roots from here.
+    #[test]
+    fn a_relay_is_checked_against_mozillas_roots_the_systems_and_the_callers() {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name.push(rcgen::DnType::CommonName, "the caller's own");
+        let ca = ca.self_signed(&key).expect("self-sign").der().to_vec();
+
+        let mut config = unroutable_config();
+        config.upstream_ca_certs = vec![ca.clone()];
+        let roots = unroutable_session(config).upstream_roots().expect("a valid CA").roots;
+
+        let mut wanted = rustls::RootCertStore::empty();
+        wanted.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        wanted.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        wanted.add(ca.into()).expect("a valid CA");
+        assert!(wanted.roots.iter().all(|root| roots.contains(root)));
     }
 
     #[tokio::test]

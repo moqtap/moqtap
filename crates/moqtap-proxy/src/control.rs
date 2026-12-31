@@ -596,12 +596,6 @@ impl ProxyControl {
     /// started with — the same check, reporting the same error, run here
     /// rather than at the next connect, so a refusal is attached to the call
     /// that caused it instead of to a connection failure minutes later.
-    ///
-    /// [`ControlError::Unsupported`] on [`Leg::Upstream`] when the upstream
-    /// is WebTransport. That endpoint is built inside the WebTransport
-    /// library, which takes no `quinn::TransportConfig` and hands back no
-    /// endpoint to install one on, so the profile could only be stored and
-    /// ignored.
     pub fn set_transport(&self, leg: Leg, p: TransportProfile) -> Result<(), ControlError> {
         match leg {
             Leg::Client => {
@@ -609,16 +603,6 @@ impl ProxyControl {
                 self.plane.set_client_transport(config);
                 Ok(())
             }
-            Leg::Upstream if self.plane.legs.upstream_webtransport => Err(
-                // Named exactly as the field on `ProxySessionConfig` names
-                // it, so the refusal and the setting it refuses read as the
-                // same thing.
-                ControlError::Unsupported {
-                    what: "transport profile",
-                    leg,
-                    transport: "webtransport",
-                },
-            ),
             Leg::Upstream => {
                 // Built and thrown away: the point is the refusal, which has
                 // to happen now rather than at the next dial. The profile
@@ -1455,9 +1439,6 @@ pub(crate) struct LegSetup {
     pub(crate) client_installer: Option<Arc<dyn TransportInstaller>>,
     /// The same for the relay leg.
     pub(crate) upstream_installer: Option<Arc<dyn TransportInstaller>>,
-    /// Whether the relay leg is a WebTransport upstream, which cannot take
-    /// transport parameters at all.
-    pub(crate) upstream_webtransport: bool,
 }
 
 /// This proxy's shaping profile, and whether it paces.

@@ -319,12 +319,8 @@
 //! * **A WebTransport *upstream* cannot honour a socket, and says so.**
 //!   Setting one there returns
 //!   [`error::ProxyError::UpstreamSocketUnsupported`] and connects to
-//!   nothing. `upstream_transport_config` is merely ignored in the same
-//!   situation, and the asymmetry is the point: a dropped transport config
-//!   yields a working connection with unchosen windows, while a dropped
-//!   socket yields a relay leg that bypasses the caller's decorator
-//!   entirely — every impairment armed on it reported and applied to
-//!   nothing, and a run that looks clean because it *is* clean.
+//!   nothing: a dropped socket would yield a relay leg that bypasses the
+//!   caller's decorator entirely.
 //! * **One socket per session on the upstream seam.** Two endpoints reading
 //!   one socket steal each other's datagrams, and a packet for a connection
 //!   an endpoint does not own is discarded, so sessions that run
@@ -563,10 +559,7 @@
 //! value distinguishes that from a setting that reached everything
 //! afterwards. The one instrument that makes it bite on a session already
 //! running is `close_session`: a leg that reconnects is a leg that installs
-//! it. A WebTransport upstream cannot take one at all — that endpoint is
-//! built inside the WebTransport library, which takes no transport config
-//! and hands back no endpoint — and says so with
-//! [`control::ControlError::Unsupported`] rather than storing it.
+//! it.
 //!
 //! # Writing the configuration down
 //!

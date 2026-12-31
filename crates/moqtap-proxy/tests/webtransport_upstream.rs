@@ -1,86 +1,11 @@
-//! The relay leg dialled as a **WebTransport** upstream, and the one
-//! configuration that leg silently drops.
+//! The relay leg dialled as a **WebTransport** upstream: it forwards, and it
+//! installs `upstream_transport_config` as the raw-QUIC leg does.
 //!
-//! `impair_e2e.rs::webtransport_ingress` covers the other direction: a real
-//! `wtransport` client reaching this proxy's listener. Of the suite's other
-//! WebTransport-upstream rows, `impair_e2e.rs` dials a WebTransport URL at a
-//! port answering raw QUIC and asserts on the error that comes back, and
-//! `control_reconfigure.rs`'s `relay.invalid` row never dials at all — it
-//! asserts that `ProxyControl::set_transport` refuses a profile on a
-//! WebTransport upstream before any session exists. The one other row that
-//! stands a `wtransport::Endpoint::server` up, `control_reconfigure.rs`'s
-//! live relay leg, does forward a payload across that leg and compare it at
-//! the far end, but as a side-check that a refused profile left the session
-//! as it was: its subject is the control plane's answer. This file's subject
-//! is the dial-and-forward path itself, and the `upstream_transport_config`
-//! that disappears somewhere along it.
-//!
-//! # Why the fixture exists, which is not the handshake
-//!
-//! `ProxySessionConfig` carries two things a WebTransport upstream cannot
-//! take, and the proxy treats them differently on purpose:
-//!
-//! * `upstream_socket` is **refused** — [`ProxyError::UpstreamSocketUnsupported`],
-//!   and no connection is attempted. `impair_e2e.rs` asserts that refusal
-//!   and its rendered message.
-//! * `upstream_transport_config` is **dropped**, in silence, and the session
-//!   connects anyway.
-//!
-//! The asymmetry is deliberate rather than an oversight: a dropped transport
-//! config yields a working connection whose windows the caller did not pick,
-//! while a dropped socket yields a relay leg that bypasses the caller's
-//! decorator entirely — every impairment armed on it reported and applied to
-//! nothing, and a run that looks clean because it *is* clean.
-//!
-//! Nothing else in the suite observes the second half of that argument. A
-//! transport config handed to a WebTransport upstream disappears between
-//! `ProxySessionConfig` and `wtransport::ClientConfig`, and no counter, no
-//! event and no error says so. This file is where that silence is written
-//! down, so that the day it stops being silent is a red test with an
-//! explanation in it rather than a behaviour change nobody noticed.
-//!
-//! # Three worlds, and this file asserts the one that exists
-//!
-//! [`a_transport_config_on_a_webtransport_upstream_is_dropped`] runs a
-//! session whose profile could not possibly have been applied unseen, and
-//! sorts the result into one of three outcomes:
-//!
-//! | What happened | What it means |
-//! |---|---|
-//! | the session connected and the payload arrived | the config was dropped — today |
-//! | the session refused to run | the config became a refusal, as the socket already is |
-//! | the session connected and nothing arrived | the config was honoured |
-//!
-//! Only the first is asserted, because only the first exists. The other two
-//! each fail with a message naming which world the reader has landed in and
-//! what to do about it, because "assertion failed: delivered.is_some()" on a
-//! deliberate behaviour change is a morning wasted.
-//!
-//! # The profile, and why it is a zero send window
-//!
-//! A dropped configuration is invisible by construction: the run that
-//! ignores it and the run that honours a harmless setting look identical. So
-//! the profile here sets exactly one field, `send_window = 0`, which stops
-//! every byte of stream data the leg would carry while leaving the handshake
-//! — CRYPTO frames, not stream data — untouched. A leg that honours it
-//! connects and delivers nothing. That is a difference no amount of
-//! bookkeeping can hide, and it needs no clock: the payload cannot arrive at
-//! any speed.
-//!
-//! [`the_same_profile_stops_a_quic_upstream_dead`] is the other half of that
-//! claim and the reason it is worth making. It runs the identical profile
-//! against a raw-QUIC upstream, where `connect_upstream_quic` does install
-//! it, and asserts the payload never arrives. Without it, the WebTransport
-//! test above is green against a profile that was applied and did nothing,
-//! and would keep being green if `send_window` stopped meaning anything.
-//!
-//! It is not a second copy of `transport_config.rs`, which already covers
-//! the QUIC upstream's transport-config seam and covers it better, through a
-//! transport parameter the peer can read back. That observable says the
-//! config reached the endpoint; it cannot say anything about *this* profile,
-//! whose one field is a send-side limit with nothing on the wire to look at.
-//! The claim here is narrower and local: the value handed to the
-//! WebTransport leg is a value that bites.
+//! The profile that shows it is `send_window = 0`, which stops every byte of
+//! stream data and leaves the QUIC handshake alone. A WebTransport session
+//! opens with a request on a stream, so a leg that installs it never opens
+//! one. [`the_same_profile_stops_a_quic_upstream_dead`] checks the profile
+//! itself on the other transport.
 
 #![cfg(feature = "webtransport")]
 
@@ -434,55 +359,17 @@ async fn a_webtransport_upstream_is_dialled_and_carries_the_forwarded_payload() 
     );
 }
 
-/// A transport config set on a WebTransport upstream is dropped, and the
-/// session runs on.
-///
-/// This asserts today's behaviour and nothing else. `wtransport` builds its
-/// own endpoint from a `wtransport::ClientConfig`, so a
-/// `quinn::TransportConfig` on `ProxySessionConfig` has nowhere to go and is
-/// discarded between the two — with no error, no event and no counter. The
-/// session connects and forwards exactly as
-/// [`a_webtransport_upstream_is_dialled_and_carries_the_forwarded_payload`]
-/// does, which is the whole observation: the profile made no difference to a
-/// run it could not have survived.
-///
-/// The profile is [`zero_send_window`], and
-/// [`the_same_profile_stops_a_quic_upstream_dead`] is what keeps that
-/// meaningful — it shows the same value does stop a leg that installs it. A
-/// profile that was applied and harmless would pass here and fail there.
-///
-/// Both other outcomes fail loudly, because each of them is a real change
-/// somebody made deliberately and the reader's next question is which one.
+/// A transport config reaches the WebTransport leg: with no send window its
+/// session request cannot leave, and the dial times out.
 #[tokio::test]
-async fn a_transport_config_on_a_webtransport_upstream_is_dropped() {
+async fn a_transport_config_on_a_webtransport_upstream_is_installed() {
     let run = run_over_webtransport(Some(zero_send_window())).await;
 
-    if let Some(ended) = run.gave_up {
-        panic!(
-            "the session finished with {ended:?} instead of connecting. A transport config on a \
-             WebTransport upstream is dropped in silence, as this test asserts; if it is \
-             now refused — as a supplied socket already is — then this is the intended new \
-             behaviour and this test is the one that has to change: assert the refusal and its \
-             rendered message, the way impair_e2e.rs asserts \
-             ProxyError::UpstreamSocketUnsupported."
-        );
-    }
-
-    match run.delivered.as_deref() {
-        Some(PAYLOAD) => {}
-        None => panic!(
-            "the session connected to the WebTransport upstream and no byte of the forwarded \
-             stream arrived within {DELIVERY_WINDOW:?}. That is what a send_window of 0 does to a \
-             leg that installs it, so upstream_transport_config now reaches the WebTransport \
-             upstream instead of being dropped. If that is intended, this test should assert the \
-             config's effect rather than its absence."
-        ),
-        Some(other) => panic!(
-            "the forwarded stream arrived at the WebTransport upstream altered: {} bytes against \
-             an expected {}",
-            other.len(),
-            PAYLOAD.len()
-        ),
+    match run.gave_up {
+        Some(Err(ProxyError::UpstreamConnect(reason))) => {
+            assert!(reason.contains("timed out"), "{reason}")
+        }
+        other => panic!("a leg with no send window opened a session: {other:?}"),
     }
 }
 
@@ -490,10 +377,8 @@ async fn a_transport_config_on_a_webtransport_upstream_is_dropped() {
 /// is installed, stops the forwarded payload dead.
 ///
 /// This is not a test of quinn. It is what makes
-/// [`a_transport_config_on_a_webtransport_upstream_is_dropped`] a claim
-/// about the WebTransport leg rather than about a harmless setting. Same
-/// profile, same client, same payload, same proxy — one field of
-/// `ProxySessionConfig` different — and the outcome inverts.
+/// [`a_transport_config_on_a_webtransport_upstream_is_installed`] a claim
+/// about a profile that bites.
 ///
 /// The handshake is asserted separately from the delivery, and the order
 /// matters: `send_window` bounds unacknowledged *stream* data, so a leg that
@@ -511,8 +396,6 @@ async fn the_same_profile_stops_a_quic_upstream_dead() {
     );
     assert_eq!(
         run.delivered, None,
-        "the forwarded stream arrived at a QUIC upstream configured with a zero send window, so \
-         the profile the WebTransport test hands over is one that changes nothing even where it \
-         is installed, and that test proves nothing"
+        "the forwarded stream arrived at a QUIC upstream configured with a zero send window"
     );
 }

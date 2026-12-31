@@ -19,7 +19,7 @@ use crate::event::{ProxyEvent, SessionId};
 use crate::hook::{NoOpHook, ProxyHook};
 use crate::listener::{ClientRequest, Handshake, Listener, ListenerConfig, Rejection};
 use crate::observer::ProxyObserver;
-use crate::session::{ProxySession, ProxySessionConfig, UpstreamTransportType};
+use crate::session::{ProxySession, ProxySessionConfig};
 
 /// Configuration for the transparent proxy.
 pub struct ProxyConfig {
@@ -618,16 +618,6 @@ impl LegSetup {
         Self {
             client_installer: config.listener.installer.clone(),
             upstream_installer: config.session.upstream_installer.clone(),
-            // Read once, here, because it cannot change: the upstream
-            // transport is a field of the template and no request replaces
-            // it. A WebTransport upstream builds its endpoint inside the
-            // WebTransport library, which takes no `quinn::TransportConfig`
-            // and returns no endpoint to install one on, so a transport
-            // profile aimed at that leg has nowhere to go.
-            upstream_webtransport: matches!(
-                config.session.upstream_transport,
-                UpstreamTransportType::WebTransport { .. }
-            ),
         }
     }
 }

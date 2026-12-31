@@ -715,3 +715,262 @@ async fn an_idle_session_survives_on_the_default_keep_alives() {
 async fn without_keep_alives_the_same_idle_session_dies() {
     assert!(!idle_session(Some(Duration::ZERO)).await, "the control survived; it proves nothing");
 }
+
+// ── how a WebTransport relay is dialled ────────────────────────────────
+
+/// A relay whose certificate only a caller's CA vouches for is reached with
+/// that CA and refused without it.
+#[tokio::test]
+async fn a_relay_under_the_callers_own_ca_is_reached_with_it_alone() {
+    let ca_key = rcgen::KeyPair::generate().expect("key");
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca.self_signed(&ca_key).expect("self-sign");
+    let key = rcgen::KeyPair::generate().expect("key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()])
+        .expect("params")
+        .signed_by(&key, &rcgen::Issuer::from_params(&ca, &ca_key))
+        .expect("sign");
+    let mut relay = relay(
+        identity(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                key.serialize_der(),
+            )),
+        ),
+        None,
+        None,
+    );
+
+    for trusted in [false, true] {
+        let mut template = session_template();
+        template.skip_upstream_cert_verify = false;
+        template.upstream_ca_certs = trusted.then(|| ca_cert.der().to_vec()).into_iter().collect();
+        let proxy =
+            start_proxy(template, None, Arc::new(route_by_path), Arc::new(NoOpProxyObserver)).await;
+        let url = format!("https://{}/to/{}", proxy.addr, relay.addr.port());
+        let opened = connect(&client(None), url, None).await;
+        if trusted {
+            opened.expect("the CA vouches for the relay");
+            next_session(&mut relay).await;
+        } else {
+            assert_eq!(rejected_with(opened), Some(404));
+        }
+    }
+}
+
+/// Localhost's two addresses, in the order they are dialled.
+async fn two_addresses() -> Option<[SocketAddr; 2]> {
+    let mut addrs: Vec<_> =
+        tokio::net::lookup_host("localhost:0").await.expect("localhost resolves").collect();
+    addrs.sort_by_key(SocketAddr::is_ipv6);
+    addrs.dedup();
+    let both = <[SocketAddr; 2]>::try_from(addrs).ok();
+    if both.is_none() {
+        eprintln!("skipped: localhost does not have two addresses here");
+    }
+    both
+}
+
+/// An address that never answers costs its share of the connect timeout, and
+/// one that turns the connection away costs nothing; the relay's other address
+/// is then used.
+#[tokio::test]
+async fn a_relay_is_reached_at_its_second_address() {
+    let Some([first, second]) = two_addresses().await else { return };
+
+    for turned_away in [false, true] {
+        let (chain, key) = common::self_signed_localhost();
+        let mut relay = relay_at(second, identity(chain, key), None, None);
+        let port = relay.addr.port();
+        let first = SocketAddr::new(first.ip(), port);
+        // Either an endpoint that takes nobody, or a socket nobody reads.
+        let (quic, _) = common::spawn_quic_server(&[b"h3"]);
+        let silent = std::net::UdpSocket::bind(first).expect("the port is free there too");
+        let _silent = match turned_away {
+            true => {
+                quic.rebind(silent).expect("rebind");
+                let accepting = quic.clone();
+                tokio::spawn(async move {
+                    while let Some(incoming) = accepting.accept().await {
+                        incoming.refuse();
+                    }
+                });
+                None
+            }
+            false => Some(silent),
+        };
+        let proxy = to_localhost(port, false).await.0;
+        let started = std::time::Instant::now();
+        connect(&client(None), format!("https://{}/wt", proxy.addr), None).await.expect("served");
+        next_session(&mut relay).await;
+        let took = started.elapsed();
+        let share = Duration::from_secs(2);
+        assert_eq!(took >= share, !turned_away, "took {took:?}, turned away: {turned_away}");
+    }
+}
+
+/// A proxy to `localhost:port`: over WebTransport for `/wt`, else over raw
+/// QUIC, giving up after 4 s.
+async fn to_localhost(port: u16, verify: bool) -> (Proxy, Arc<common::RecordingObserver>) {
+    to_localhost_trusting(port, verify, Vec::new()).await
+}
+
+async fn to_localhost_trusting(
+    port: u16,
+    verify: bool,
+    cas: Vec<Vec<u8>>,
+) -> (Proxy, Arc<common::RecordingObserver>) {
+    let router = move |request: &RouteRequest<'_>, mut config: ProxySessionConfig| {
+        let RouteClient::WebTransport { path, .. } = request.client else {
+            return Err(Rejection::Forbidden);
+        };
+        config.upstream_addr = format!("localhost:{port}");
+        config.upstream_transport = match path {
+            "/wt" => {
+                UpstreamTransportType::WebTransport { url: format!("https://localhost:{port}/") }
+            }
+            _ => UpstreamTransportType::Quic,
+        };
+        config.skip_upstream_cert_verify = !verify;
+        config.upstream_ca_certs = cas.clone();
+        config.upstream_connect_timeout_secs = 4;
+        Ok(config)
+    };
+    let observer = Arc::new(common::RecordingObserver::new());
+    let proxy = start_proxy(session_template(), None, Arc::new(router), observer.clone()).await;
+    (proxy, observer)
+}
+
+/// Accepts connections on `addr` with a certificate nobody vouches for.
+fn untrusted_relay(addr: SocketAddr, alpns: &[&[u8]]) -> quinn::Endpoint {
+    let (quic, _) = common::spawn_quic_server(alpns);
+    quic.rebind(std::net::UdpSocket::bind(addr).expect("bind")).expect("rebind");
+    let accepting = quic.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = accepting.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    quic
+}
+
+/// A relay that refuses every protocol offered has answered: that is reported
+/// at once. One whose certificate fails is reported once its silent other
+/// address has had its time.
+#[tokio::test]
+async fn a_failure_is_not_lost_to_a_silent_second_address() {
+    let Some([first, second]) = two_addresses().await else { return };
+
+    // Neither dial offers `moqt-16`.
+    for (alpns, verify, reason) in [
+        (&[&b"moqt-16"[..]][..], false, "error 120"),
+        (&[&b"h3"[..], &b"moq-00"[..]][..], true, "certificate"),
+    ] {
+        let relay = untrusted_relay(first, alpns);
+        let port = relay.local_addr().expect("addr").port();
+        let _silent = std::net::UdpSocket::bind(SocketAddr::new(second.ip(), port)).expect("bind");
+        for path in ["wt", "raw"] {
+            let (proxy, observer) = to_localhost(port, verify).await;
+            let started = std::time::Instant::now();
+            let url = format!("https://{}/{path}", proxy.addr);
+            assert_eq!(rejected_with(connect(&client(None), url, None).await), Some(404));
+            let took = started.elapsed();
+            let said = started_and_ended(&observer).await;
+            assert!(said.contains(reason), "{path}: {said}");
+            assert_eq!(took < Duration::from_secs(2), !verify, "{path}: took {took:?}");
+        }
+    }
+}
+
+/// One server with a bad certificate does not cost the relay's others.
+#[tokio::test]
+async fn a_bad_certificate_moves_on_to_the_next_address() {
+    let Some([first, second]) = two_addresses().await else { return };
+
+    let ca_key = rcgen::KeyPair::generate().expect("key");
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca.self_signed(&ca_key).expect("self-sign").der().to_vec();
+    let key = rcgen::KeyPair::generate().expect("key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .expect("params")
+        .signed_by(&key, &rcgen::Issuer::from_params(&ca, &ca_key))
+        .expect("sign");
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+
+    // WebTransport.
+    let mut relay =
+        relay_at(second, identity(vec![cert.der().clone()], key.clone_key()), None, None);
+    let port = relay.addr.port();
+    let bad = untrusted_relay(SocketAddr::new(first.ip(), port), &[b"h3"]);
+    let (proxy, _) = to_localhost_trusting(port, true, vec![ca_cert.clone()]).await;
+    let url = format!("https://{}/wt", proxy.addr);
+    connect(&client(None), url, None).await.expect("the second address serves");
+    next_session(&mut relay).await;
+    drop(bad);
+
+    // Raw QUIC.
+    let mut tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .expect("server cert");
+    tls.alpn_protocols = vec![b"moq-00".to_vec()];
+    let tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("QUIC TLS");
+    let config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+    let good = quinn::Endpoint::server(config, second).expect("bind");
+    let port = good.local_addr().expect("addr").port();
+    let _bad = untrusted_relay(SocketAddr::new(first.ip(), port), &[b"moq-00"]);
+    let (proxy, _) = to_localhost_trusting(port, true, vec![ca_cert]).await;
+    let page = client(None);
+    let url = format!("https://{}/raw", proxy.addr);
+    let (opened, served) = tokio::join!(connect(&page, url, None), async {
+        good.accept().await.expect("dialled").await
+    });
+    served.expect("the second address serves");
+    opened.expect("the page is answered");
+}
+
+/// A dial that is cancelled closes the socket it was made on.
+#[tokio::test]
+async fn a_cancelled_dial_leaves_no_socket_open() {
+    for path in ["wt", "raw"] {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let port = silent.local_addr().expect("addr").port();
+        let router = move |request: &RouteRequest<'_>, mut config: ProxySessionConfig| {
+            let RouteClient::WebTransport { path, .. } = request.client else {
+                return Err(Rejection::Forbidden);
+            };
+            config.upstream_addr = format!("127.0.0.1:{port}");
+            config.upstream_transport = match path {
+                "/wt" => UpstreamTransportType::WebTransport {
+                    url: format!("https://127.0.0.1:{port}/"),
+                },
+                _ => UpstreamTransportType::Quic,
+            };
+            config.upstream_connect_timeout_secs = 0;
+            Ok(config)
+        };
+        let observer = Arc::new(common::RecordingObserver::new());
+        let proxy = start_proxy(session_template(), None, Arc::new(router), observer.clone()).await;
+        let url = format!("https://{}/{path}", proxy.addr);
+        let pending = tokio::spawn(async move { connect(&client(None), url, None).await });
+        let mut buf = [0; 2048];
+        let (_, from) = tokio::time::timeout(TIMEOUT, silent.recv_from(&mut buf))
+            .await
+            .expect("the relay was dialled")
+            .expect("received");
+        let bind = SocketAddr::from(([0, 0, 0, 0], from.port()));
+        assert!(std::net::UdpSocket::bind(bind).is_err(), "{path}: the dial's socket is open");
+
+        let control = proxy.proxy.control();
+        let id = control.sessions()[0];
+        control.close_session(id, 0, b"stop").expect("the session is live");
+        assert_eq!(rejected_with(pending.await.expect("the client task")), Some(404));
+        let start = tokio::time::Instant::now();
+        while std::net::UdpSocket::bind(bind).is_err() {
+            assert!(start.elapsed() < TIMEOUT, "{path}: the socket is still open");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}

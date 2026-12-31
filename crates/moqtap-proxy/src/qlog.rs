@@ -142,20 +142,6 @@
 //! two connections writes both of them into one file, behind one preamble,
 //! with no record saying where either begins.
 //!
-//! And **a WebTransport upstream ignores its transport configuration
-//! entirely**, sink and all. `wtransport` builds that endpoint, so the config
-//! this crate resolved is dropped without an error — which is a defensible
-//! answer for flow-control windows (the connection still works, with quinn's
-//! defaults) and a bad one for a capture: the preamble is written when the
-//! sink is *built*, so the caller gets a file that exists, parses, names a
-//! `qlog_version` and will never hold a single event. There is no refusal for
-//! it, because the sink is attached to a `quinn::TransportConfig` and the step
-//! that does it is shared with the client leg, which has no upstream
-//! transport to dispatch on. Capture the client leg instead, through
-//! [`ListenerConfig::qlog`] — that endpoint is always QUIC, even for a
-//! WebTransport client, because the proxy builds the QUIC endpoint and hands
-//! the connection up.
-//!
 //! [`Listener`]: crate::listener::Listener
 //! [`ListenerConfig::qlog`]: crate::listener::ListenerConfig::qlog
 //! [`ProxyError::TransportConfigAndQlog`]: crate::error::ProxyError::TransportConfigAndQlog

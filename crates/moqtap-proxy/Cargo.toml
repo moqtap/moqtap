@@ -64,7 +64,7 @@ draft22 = ["moqtap-client/draft22", "moqtap-codec/draft22"]
 draft23 = ["moqtap-client/draft23", "moqtap-codec/draft23"]
 
 cert-gen = ["rcgen"]
-webtransport = ["wtransport", "moqtap-client/webtransport"]
+webtransport = ["wtransport", "dep:url", "moqtap-client/webtransport"]
 # Copies WebTransport protocol negotiation between the two legs. Needs the
 # patched `wtransport` in this workspace's `vendor/wtransport`, so it does not
 # build against the registry copy.
@@ -142,6 +142,7 @@ bytes = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
+rustls-native-certs = "0.8"
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -149,6 +150,7 @@ rcgen = { version = "0.14", optional = true }
 ring = "0.17"
 time = "0.3"
 wtransport = { workspace = true, optional = true }
+url = { version = "2", optional = true }
 # Optional, and off unless `impair` asks for it. The forwarding path is still
 # agnostic: both socket seams take an `Arc<dyn quinn::AsyncUdpSocket>` and know
 # nothing about impairment. What this edge adds is a control-plane verb that can

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A WebTransport upstream takes `upstream_transport_config`, `upstream_transport_profile` and `upstream_qlog` in full, and `ProxyControl::set_transport` no longer refuses that leg.
+
+### Changed
+
+- Both kinds of upstream trust Mozilla's roots, the system's and `upstream_ca_certs`. A QUIC upstream did not trust the system's, nor a WebTransport one Mozilla's.
+- An upstream that refuses every protocol offered (TLS alert 120) ends the attempt; a QUIC upstream's other addresses were still tried.
+
+### Fixed
+
+- A WebTransport upstream ignored `upstream_ca_certs`.
+- A WebTransport upstream is tried at each of its addresses, IPv4 first, sharing `upstream_connect_timeout_secs`; only the first was dialled.
+- When no address of an upstream connects, the failure of one that answered is reported; a silent one turned it into a timeout.
+
 ## [0.16.0] - 2026-12-30
 
 ### Changed
