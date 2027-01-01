@@ -53,12 +53,12 @@ hex = "0.4"
 ciborium = "0.2"
 criterion = { version = "0.5", features = ["html_reports"] }
 
-# `wtransport` 0.7.2 with one patch applied: the CONNECT response survives into
-# the `Connection` instead of being parsed and dropped. `vendor/wtransport/PATCH.md`
-# has the diff and the reasoning; the short version is that `WT-Protocol` — the
-# server's half of WebTransport version negotiation, and the only channel drafts
-# 15 through 22 have over that transport — arrives in that response and nowhere
-# else.
+# `wtransport` 0.7.2 with two patches, both in `vendor/wtransport/PATCH.md`. One
+# is an upstream fix no release has yet. In the other, the CONNECT response
+# survives into the `Connection` instead of being parsed and dropped:
+# `WT-Protocol` — the server's half of WebTransport version negotiation, and the
+# only channel drafts 15 through 22 have over that transport — arrives in that
+# response and nowhere else.
 #
 # A `[patch]` section applies to whatever workspace is being *built*, and is not
 # carried into a published crate. So `moqtap-client` may only reach this API

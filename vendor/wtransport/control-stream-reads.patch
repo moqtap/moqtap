@@ -1,0 +1,236 @@
+diff --git a/src/driver/streams/connect.rs b/src/driver/streams/connect.rs
+index bce6db1..a90ebe1 100644
+--- a/src/driver/streams/connect.rs
++++ b/src/driver/streams/connect.rs
+@@ -1,41 +1,41 @@
++use crate::driver::streams::session::StreamSession;
++use crate::driver::streams::ControlStreamFuture;
++use crate::driver::streams::ProtoReadError;
++use crate::driver::DriverError;
++use crate::error::ApplicationClose;
+ use tracing::debug;
+ use wtransport_proto::bytes::IoReadError;
+-use wtransport_proto::capsule::capsules;
++use wtransport_proto::capsule::capsules::CloseWebTransportSession;
+ use wtransport_proto::capsule::Capsule;
+-use wtransport_proto::capsule::{self};
++use wtransport_proto::capsule::CapsuleKind;
+ use wtransport_proto::error::ErrorCode;
+ use wtransport_proto::frame::FrameKind;
+ use wtransport_proto::varint::VarInt;
+ 
+-use super::session::StreamSession;
+-use super::ProtoReadError;
+-use crate::driver::DriverError;
+-use crate::error::ApplicationClose;
+-use std::future::pending;
+-
+ pub struct ConnectStream {
+-    stream: Option<StreamSession>,
++    reader: ControlStreamFuture,
+ }
+ 
+ impl ConnectStream {
+     pub fn empty() -> Self {
+-        Self { stream: None }
++        Self {
++            reader: ControlStreamFuture::default(),
++        }
+     }
+ 
+     pub fn is_empty(&self) -> bool {
+-        self.stream.is_none()
++        self.reader.is_empty()
+     }
+ 
+     pub fn set_stream(&mut self, stream: StreamSession) {
+-        self.stream = Some(stream);
++        self.reader.set(Self::read_capsules(stream));
+     }
+ 
+     pub async fn run(&mut self) -> DriverError {
+-        let stream = match self.stream.as_mut() {
+-            Some(stream) => stream,
+-            None => pending().await,
+-        };
++        self.reader.run().await
++    }
+ 
++    async fn read_capsules(mut stream: StreamSession) -> DriverError {
+         loop {
+             return match stream.read_frame().await {
+                 Ok(frame) => {
+@@ -46,10 +46,7 @@ impl ConnectStream {
+ 
+                     let capsule = match Capsule::with_frame(&frame) {
+                         Some(capsule)
+-                            if matches!(
+-                                capsule.kind(),
+-                                capsule::CapsuleKind::CloseWebTransportSession
+-                            ) =>
++                            if matches!(capsule.kind(), CapsuleKind::CloseWebTransportSession) =>
+                         {
+                             capsule
+                         }
+@@ -65,17 +62,13 @@ impl ConnectStream {
+                         }
+                     };
+ 
+-                    let close_session =
+-                        match capsules::CloseWebTransportSession::with_capsule(&capsule) {
+-                            Ok(close_session) => close_session,
+-                            Err(error_code) => return DriverError::Proto(error_code),
+-                        };
++                    let close_session = match CloseWebTransportSession::with_capsule(&capsule) {
++                        Ok(close_session) => close_session,
++                        Err(error_code) => return DriverError::Proto(error_code),
++                    };
+ 
+                     // reset right away to avoid receiving additional data which requires resetting with ErrorCode::Message.
+-                    self.stream
+-                        .take()
+-                        .unwrap()
+-                        .reset(ErrorCode::NoError.to_code());
++                    stream.reset(ErrorCode::NoError.to_code());
+ 
+                     DriverError::ApplicationClosed(ApplicationClose::new(
+                         close_session.error_code(),
+diff --git a/src/driver/streams/mod.rs b/src/driver/streams/mod.rs
+index 7382c48..b43249b 100644
+--- a/src/driver/streams/mod.rs
++++ b/src/driver/streams/mod.rs
+@@ -1,6 +1,7 @@
+ use crate::driver::utils::streamid_q2w;
+ use crate::driver::utils::varint_q2w;
+ use crate::driver::utils::varint_w2q;
++use crate::driver::DriverError;
+ use crate::error::ClosedStream;
+ use crate::error::StreamReadError;
+ use crate::error::StreamReadExactError;
+@@ -8,6 +9,8 @@ use crate::error::StreamWriteError;
+ use crate::SessionId;
+ use crate::StreamId;
+ use crate::VarInt;
++use std::future::pending;
++use std::future::Future;
+ use std::pin::Pin;
+ use std::task::ready;
+ use std::task::Context;
+@@ -23,6 +26,31 @@ use wtransport_proto::stream_header::StreamKind;
+ pub type ProtoReadError = wtransport_proto::stream::IoReadError;
+ pub type ProtoWriteError = wtransport_proto::stream::IoWriteError;
+ 
++// The driver recreates run_control_streams on every select! iteration. Keep the
++// future that owns the stream and any partially read frame alive between polls.
++#[derive(Default)]
++struct ControlStreamFuture(Option<Pin<Box<dyn Future<Output = DriverError> + Send>>>);
++
++impl ControlStreamFuture {
++    fn is_empty(&self) -> bool {
++        self.0.is_none()
++    }
++
++    fn set<F>(&mut self, future: F)
++    where
++        F: Future<Output = DriverError> + Send + 'static,
++    {
++        self.0 = Some(Box::pin(future));
++    }
++
++    async fn run(&mut self) -> DriverError {
++        match self.0.as_mut() {
++            Some(future) => future.await,
++            None => pending().await,
++        }
++    }
++}
++
+ #[derive(Debug)]
+ pub struct AlreadyStop;
+ 
+diff --git a/src/driver/streams/settings.rs b/src/driver/streams/settings.rs
+index 8b02b6e..e59c025 100644
+--- a/src/driver/streams/settings.rs
++++ b/src/driver/streams/settings.rs
+@@ -1,5 +1,6 @@
+ use crate::driver::streams::unilocal::StreamUniLocalH3;
+ use crate::driver::streams::uniremote::StreamUniRemoteH3;
++use crate::driver::streams::ControlStreamFuture;
+ use crate::driver::streams::ProtoReadError;
+ use crate::driver::streams::ProtoWriteError;
+ use crate::driver::DriverError;
+@@ -76,25 +77,26 @@ impl LocalSettingsStream {
+ }
+ 
+ pub struct RemoteSettingsStream {
+-    stream: Option<StreamUniRemoteH3>,
++    reader: ControlStreamFuture,
+     settings: watch::Sender<Option<Settings>>,
+ }
+ 
+ impl RemoteSettingsStream {
+     pub fn empty() -> Self {
+         Self {
+-            stream: None,
++            reader: ControlStreamFuture::default(),
+             settings: watch::channel(None).0,
+         }
+     }
+ 
+     pub fn is_empty(&self) -> bool {
+-        self.stream.is_none()
++        self.reader.is_empty()
+     }
+ 
+     pub fn set_stream(&mut self, stream: StreamUniRemoteH3) {
+         assert!(matches!(stream.kind(), StreamKind::Control));
+-        self.stream = Some(stream);
++        self.reader
++            .set(Self::read_settings(stream, self.settings.clone()));
+     }
+ 
+     pub fn subscribe(&self) -> RemoteSettingsWatcher {
+@@ -102,13 +104,20 @@ impl RemoteSettingsStream {
+     }
+ 
+     pub async fn run(&mut self) -> DriverError {
++        self.reader.run().await
++    }
++
++    async fn read_settings(
++        mut stream: StreamUniRemoteH3,
++        sender: watch::Sender<Option<Settings>>,
++    ) -> DriverError {
+         loop {
+-            let frame = match self.read_frame().await {
++            let frame = match Self::read_frame(&mut stream).await {
+                 Ok(frame) => frame,
+                 Err(driver_error) => return driver_error,
+             };
+ 
+-            if self.settings.borrow().is_none() {
++            if sender.borrow().is_none() {
+                 if !matches!(frame.kind(), FrameKind::Settings) {
+                     return DriverError::Proto(ErrorCode::MissingSettings);
+                 }
+@@ -118,18 +127,14 @@ impl RemoteSettingsStream {
+                     Err(error_code) => return DriverError::Proto(error_code),
+                 };
+ 
+-                self.settings.send_replace(Some(settings));
++                sender.send_replace(Some(settings));
+             } else if !matches!(frame.kind(), FrameKind::Exercise(_)) {
+                 return DriverError::Proto(ErrorCode::FrameUnexpected);
+             }
+         }
+     }
+ 
+-    async fn read_frame<'a>(&mut self) -> Result<Frame<'a>, DriverError> {
+-        let Some(stream) = self.stream.as_mut() else {
+-            return pending().await;
+-        };
+-
++    async fn read_frame(stream: &mut StreamUniRemoteH3) -> Result<Frame<'static>, DriverError> {
+         match stream.read_frame().await {
+             Ok(frame) => Ok(frame),
+             Err(ProtoReadError::H3(error_code)) => Err(DriverError::Proto(error_code)),

@@ -7,7 +7,7 @@
 # tracing-subscriber — needed only by this crate's own test suite, which is not
 # vendored either). What was added: the empty `[workspace]` below. Everything
 # else is upstream's, unedited, including the version number: this is 0.7.2 plus
-# one patch, not a fork with a version of its own, and a bump upstream should be
+# two patches, not a fork with a version of its own, and a bump upstream should be
 # taken by re-vendoring rather than by editing here.
 
 # This directory sits inside the moqtap workspace without being a member of it,

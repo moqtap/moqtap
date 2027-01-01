@@ -1,21 +1,23 @@
-# wtransport 0.7.2 — the CONNECT response survives the handshake
+# wtransport 0.7.2 with two patches
 
-This directory is `wtransport` 0.7.2 as published to crates.io, with one patch
-applied. `connect-response.patch` is that patch, and it is the whole difference:
-every other file here is byte-identical to the registry copy, which is how it
-should stay.
+This directory is `wtransport` 0.7.2 as published to crates.io, with two patches
+applied: `connect-response.patch`, which is ours, and
+`control-stream-reads.patch`, which is upstream's. They are the whole
+difference: every other file here is byte-identical to the registry copy, which
+is how it should stay.
 
 ```sh
 # Reproduce this directory from scratch
 cargo add wtransport@0.7.2                      # or take it out of ~/.cargo/registry
 cp -r <registry>/wtransport-0.7.2/src .
 patch -p1 < connect-response.patch
+patch -p1 < control-stream-reads.patch
 ```
 
-Each hunk is marked `PATCH:` in the source, so the changed lines are findable
+Each hunk of ours is marked `PATCH:` in the source, so the changed lines are findable
 without the diff in hand.
 
-## What it changes
+## What `connect-response.patch` changes
 
 A WebTransport session opens with an HTTP/3 extended CONNECT. The client sends a
 request, the server answers with a `:status` and whatever fields it chose, and
@@ -66,7 +68,15 @@ The rejection status is the same fact from the other side. A server that reads
 an offer and refuses it answers about a *draft*; one that 404s answers about a
 path. Both used to arrive as the same empty variant.
 
-## Its status
+## What `control-stream-reads.patch` fixes
+
+A connection whose SETTINGS frame arrived in pieces could be closed with
+H3_FRAME_UNEXPECTED or H3_EXCESSIVE_LOAD, or never open: the driver dropped a
+half-finished read and lost its bytes. It is upstream commit `930bab9`
+(<https://github.com/BiagioFesta/wtransport/issues/331>), without its tests,
+which are not vendored. Drop it with the first release after 0.7.2.
+
+## The status of `connect-response.patch`
 
 Local, deliberately, and intended for upstream. Until it is upstream:
 
@@ -86,5 +96,5 @@ becomes a version bump.
 
 `wtransport` is MIT OR Apache-2.0, by Biagio Festa —
 <https://github.com/BiagioFesta/wtransport>. Vendoring it does not change that;
-the copy here carries the same terms as the original, and the patch above is
-offered on the same.
+the copy here carries the same terms as the original, and
+`connect-response.patch` is offered on the same.
